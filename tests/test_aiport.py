@@ -24,9 +24,11 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from PIL import Image
+from yarl import URL
 
 from keystone import aiport, aiport_flv, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
+from keystone.aiport_basic_motion import BasicMotionPolicy
 from keystone.aiport_detector import (
     Detection,
     MotionGate,
@@ -34,12 +36,14 @@ from keystone.aiport_detector import (
     SnapshotRingBuffer,
 )
 from keystone.aiport_flv import (
+    MotionVideoBuffer,
     build_clock_sync_tag,
+    build_flv_tag,
     normalize_avc_sequence_header,
     parse_flv_destination,
     redact_credentials,
 )
-from keystone.config import Config, load_config
+from keystone.config import Config, OnvifMotionSource, load_config
 from keystone.discovery import build_discovery_response, parse_discovery_query
 from keystone.lpr import PlateDetection
 from keystone.tls import (
@@ -57,6 +61,13 @@ def _encode_jpeg(img: Image.Image) -> bytes:
 
 def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
     return _encode_jpeg(Image.new("RGB", (320, 180), color))
+
+
+def _person_entry_frames() -> tuple[bytes, bytes]:
+    scene = Image.new("RGB", (320, 180), "gray")
+    empty = _encode_jpeg(scene)
+    scene.paste("white", (32, 36, 96, 144))
+    return empty, _encode_jpeg(scene)
 
 
 def _standard_flv_tags(flv: bytes, *, extended: bool = False) -> list[tuple[int, int, bytes]]:
@@ -1757,14 +1768,15 @@ async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(
         await svc._stop_camera_pipelines(cam)
 
 
-def _analyzer_camera(tmp_path, lpr=None):
+def _analyzer_camera(tmp_path, lpr=None, *, device_id="GATE", camera_motion_events="off"):
     cfg = Config(state_dir=tmp_path)
     cfg.aiport.enabled = True
+    cfg.aiport.camera_motion_events = camera_motion_events
     cfg.lpr.enabled = cfg.lpr.native_protect = True
     cfg.acceleration.ffmpeg_hwaccel = "vaapi"
     cfg.resolve_defaults()
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector(), lpr=lpr)
-    cam = PairedCameraState(device_id="GATE", stream_url="rtsp://localhost/gate")
+    cam = PairedCameraState(device_id=device_id, stream_url="rtsp://localhost/gate")
     cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
     svc._cameras[cam.device_id] = cam
     return svc, cam
@@ -1809,6 +1821,168 @@ async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, m
     assert baseline.call_args.args[0] == update.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
 
 
+def test_motion_video_keeps_whole_keyframe_groups_and_rejects_clock_jumps(monkeypatch):
+    from keystone import aiport_flv
+
+    video = MotionVideoBuffer()
+    wire = build_flv_tag(9, b"\x17\x01\x00\x00\x00sample", 0)
+    monkeypatch.setattr(aiport_flv, "MAX_GOP_CACHE_BYTES", len(wire) * 4)
+    for i in range(6):
+        video.append(b"config", wire, i % 2 == 0, i * 40, 1000 + i * 40)
+    assert video.keyframe(1000).mono_ms == 1080
+    assert video.keyframe(1200).mono_ms == 1160
+    epoch = video.epoch
+    video.append(b"config", wire, False, 120_000, 1240)
+    assert video.epoch is not epoch and video.keyframe(1240) is None
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+@pytest.mark.parametrize(("classification", "restart", "stop"), [
+    (False, False, False), (True, False, False), (False, True, False), (True, False, True),
+])
+async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, classification, restart, stop):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.detect_fps = 4
+    svc.config.aiport.analyze_max_width = 80
+    svc.config.aiport.snapshot_max_width = 160
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    # The red box appears for half a second and has already vanished when the alarm arrives.
+    encoder = await asyncio.create_subprocess_exec(
+        svc.config.ffmpeg_path, "-v", "error", "-f", "lavfi", "-i",
+        "color=black:s=160x96:r=8:d=6,drawbox=x=24:y=16:w=60:h=64:c=red:t=fill:enable='between(t,1.25,1.70)'",
+        "-c:v", "libx264", "-threads", "1", "-g", "16", "-bf", "0", "-f", "flv", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    clip, _ = await encoder.communicate()
+    assert encoder.returncode == 0
+    video = cam.motion_video = MotionVideoBuffer()
+    cam.camera_motion_selected = cam.motion_uses_relay_clock = True
+    cam.motion_listener = asyncio.create_task(asyncio.Event().wait())
+    svc._motion_policies[cam.device_id] = BasicMotionPolicy((1,))
+    cam.motion_subscription = "subscribed"
+    loop = asyncio.get_running_loop()
+    start = int(loop.time() * 1000) - 6000
+    base_wall = int(aiport.time.time() * 1000) - (int(loop.time() * 1000) - start)
+    cam.relay = SimpleNamespace(running=True, restarts=0, current_clocks=lambda: (
+        base_wall + int(loop.time() * 1000) - start, int(loop.time() * 1000) - start,
+    ))
+    config = b""
+    pos = 13
+    frames = []
+    while pos < len(clip):
+        size = int.from_bytes(clip[pos + 1:pos + 4], "big")
+        ts = int.from_bytes(clip[pos + 4:pos + 7], "big")
+        body = clip[pos + 11:pos + 11 + size]
+        if clip[pos] == 9:
+            if body[1] == 0:
+                config = body
+            elif body[1] == 1:
+                frames.append((config, build_flv_tag(9, body, ts), body[0] == 0x17, ts, start + ts))
+        pos += 15 + size
+    hits = []
+
+    async def detect(jpeg):
+        with Image.open(BytesIO(jpeg)) as sample:
+            red = sample.getpixel((20, 20))[0] > 170
+        hits.append(red)
+        return [Detection("person", .99, (150, 160, 525, 830), (.15, .16, .525, .83))] if red and classification else []
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    sent = []
+
+    async def publish(fn, payload):
+        sent.append((fn, payload))
+        return True
+
+    monkeypatch.setattr(svc, "_send_msg", publish)
+    launch = asyncio.create_subprocess_exec
+    opened = []
+
+    async def spawn(*args, **kwargs):
+        assert cam.stream_url not in args  # the recorder is the only camera connection
+        opened.append(args)
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    cleaning = asyncio.Event()
+    reaped = asyncio.Event()
+    if stop:
+        terminate = aiport.terminate_process
+
+        async def reap(proc):
+            await terminate(proc)
+            cleaning.set()
+            # The subprocess reaper can absorb cancellation while finishing its wait.
+            with contextlib.suppress(asyncio.CancelledError):
+                await reaped.wait()
+
+        monkeypatch.setattr(aiport, "terminate_process", reap)
+    previous = 10_000 if restart else 0
+    cam.motion_edges.append((False, start + 1150 - previous))
+    for config, wire, key, ts, mono in frames[:24]:
+        video.append(config, wire, key, ts, mono - previous)
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        await asyncio.sleep(.02)
+        assert cam.tracker.camera_motion is False and not opened
+        if restart:
+            cam.motion_edges.append((True, start + 1250 - previous))
+            video.motion_changed.set()
+            for config, wire, key, ts, mono in frames[24:]:
+                video.append(config, wire, key, ts, mono - previous)
+            async with asyncio.timeout(6):
+                while not hits:
+                    await asyncio.sleep(.01)
+            cam.relay.running = False
+            video.reset(start - 25)
+            cam.motion_edges.append((False, start))  # Fresh idle on the new recording.
+            async with asyncio.timeout(6):
+                while cam.tracker.camera_motion is not False or not cam.motion_resync.is_set():
+                    await asyncio.sleep(.01)
+            assert not sent
+            opened.clear()
+            hits.clear()
+            cam.relay.running = True
+            for packet in frames[:24]:
+                video.append(*packet)
+        cam.motion_edges.extend([(True, start + 1250), (False, start + 2000)])
+        video.motion_changed.set()
+        await asyncio.sleep(.02)
+        for packet in frames[24:]:
+            video.append(*packet)
+        async with asyncio.timeout(6):
+            while not any(p.get("edgeType") in {"leave", "stop"} for _, p in sent):
+                await asyncio.sleep(.02)
+            if stop:
+                await cleaning.wait()
+                task.cancel()
+                await asyncio.sleep(0)
+                reaped.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.shield(task)
+                return
+            while cam.snapshot_frames is not None:
+                await asyncio.sleep(.02)
+        assert len(opened) == 1 and any(hits)
+        edges = [p for fn, p in sent if fn == ("EventSmartDetect" if classification else "EventSmartMotion")]
+        if classification:
+            assert [p["edgeType"] for p in edges if p["edgeType"] in {"enter", "leave"}] == ["enter", "leave"]
+            assert edges[-1]["smartDetectSnapshots"]
+        else:
+            assert [p["edgeType"] for p in edges] == ["start", "stop"]
+            assert svc.snapshots.get(edges[-1]["motionSnapshot"])
+        assert abs(edges[0]["clockWall"] - (base_wall + 1250)) <= 2
+        assert abs(edges[-1]["clockWall"] - (base_wall + 2000)) <= 2
+        count = cam.frames_analyzed
+        await asyncio.sleep(.03)
+        assert cam.frames_analyzed == count
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await svc._stop_motion_listener(cam)
+
+
 async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.aiport.camera_clock = "ALL"
@@ -1837,33 +2011,44 @@ async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monke
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
-async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_path, monkeypatch):
-    svc, cam = _analyzer_camera(tmp_path)
+@pytest.mark.parametrize("restart_reader", [False, True], ids=["jpeg-restart", "source-restart"])
+async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_path, monkeypatch, restart_reader):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
     svc.config.acceleration.enabled = False
     svc.config.aiport.camera_clock = "ALL"
     svc.config.aiport.detect_fps = 4
     svc.config.aiport.snapshot_max_width = 0
     cam.width, cam.height = 160, 96
     cam.relay = svc._create_camera_relay(cam)
+    cam.motion_uses_relay_clock = True
+    svc._motion_policies[cam.device_id] = BasicMotionPolicy((1,))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
     encoded = await _encode_test_flv(svc.config.ffmpeg_path, "160x96", 24)
     video_tags = [(ts, data) for kind, ts, data in _standard_flv_tags(encoded) if kind == 9 and data[1] != 2]
     launch = asyncio.create_subprocess_exec
-    upstream = asyncio.StreamReader()
-    upstream_launches = []
+    upstreams = []
     decoders = []
     lookup = None
+    ready = asyncio.get_running_loop().create_future()
+
+    async def listen(_endpoint, observe, *, on_status, **_kwargs):
+        on_status("subscribed")
+        ready.set_result(observe)
+        await asyncio.Event().wait()
 
     async def synthetic_camera(*args, **kwargs):
         nonlocal lookup
         if "-rtsp_transport" in args:
-            upstream_launches.append(args)
-            assert len(upstream_launches) == 1
+            upstream = asyncio.StreamReader()
+            upstreams.append(upstream)
+            assert len(upstreams) <= (2 if restart_reader else 1)
             clock = cam.relay._camera_clock
             assert clock is not None and args[args.index("-write_prft") + 1] == "wallclock"
             lookup = Mock(wraps=clock._calibration_for_pts)
             monkeypatch.setattr(clock, "_calibration_for_pts", lookup)
             (probe_fd,) = kwargs["pass_fds"]
-            for second in range(20, 28):
+            for second in (17, 18, 19):
                 os.write(probe_fd, struct.pack(
                     ">I4sIIQQ", 32, b"prft", 1 << 24, 1,
                     (2_208_988_800 + 3600 + second) << 32, second * 90_000,
@@ -1878,7 +2063,7 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
         return proc
 
     def publish_clip(start_ms):
-        upstream.feed_data(b"".join(
+        upstreams[-1].feed_data(b"".join(
             aiport_flv.build_flv_tag(9, payload, start_ms + pts, extended=False)
             for pts, payload in video_tags
         ))
@@ -1889,15 +2074,25 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
                 await asyncio.sleep(0.02)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_camera)
+    monkeypatch.setattr(aiport, "listen_motion", listen)
     cam.relay.start()
     svc._ensure_analyzer(cam)
+    svc._start_motion_listener(cam)
     try:
+        observe = await asyncio.wait_for(ready, 1)
         await until(lambda: lookup is not None and cam.relay._camera_clock.calibrated)
-        upstream.feed_data(encoded[:13])
+        upstreams[-1].feed_data(encoded[:13])
+        await observe(True, None)
         publish_clip(20_000)
-        await until(lambda: cam.frames_analyzed >= 4)
+        await until(lambda: cam.frames_analyzed >= 4 and cam.tracker.camera_motion is True)
         assert lookup.call_args_list[0].args[0] == 20_000
-        decoders[0].kill()
+        assert not cam.relay.running  # The shared reader has no Protect sink.
+        if restart_reader:
+            upstreams[-1].feed_eof()
+            await until(lambda: len(upstreams) == 2 and cam.relay._camera_clock.calibrated)
+            upstreams[-1].feed_data(encoded[:13])
+        else:
+            decoders[0].kill()
         await until(lambda: len(decoders) == 2)
         before_rejoin = len(lookup.call_args_list)
         publish_clip(23_000)
@@ -1905,9 +2100,19 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
         # FFmpeg can skip early frames while probing. Its first output still belongs
         # to the cached 22-second GOP, with no rebasing or filler before that GOP.
         first, second = (call.args[0] for call in lookup.call_args_list[before_rejoin:before_rejoin + 2])
-        assert 22_000 <= first < 23_000
+        if restart_reader:
+            assert 23_000 <= first < 24_000
+            assert cam.tracker.camera_motion is None
+        else:
+            assert 22_000 <= first < 23_000
+            assert cam.tracker.camera_motion is True
         assert second - first == 250
-        assert len(upstream_launches) == 1 and cam.relay.restarts == 0
+        assert cam.relay.restarts == int(restart_reader)
+        await observe(False, None)
+        publish_clip(26_000)
+        await until(lambda: cam.tracker.camera_motion is False)
+        edges = [c.args[1]["edgeType"] for c in send.await_args_list if c.args[0] == "EventSmartMotion"]
+        assert edges == ([] if restart_reader else ["start", "stop"])
     finally:
         await svc._stop_camera_pipelines(cam)
 
@@ -1964,6 +2169,873 @@ async def test_camera_clock_retries_local_startup_with_backoff(tmp_path, monkeyp
     assert (recovered["wall_ms"], recovered["stream_ms"]) == (102_500, 12_500)
     assert recovered["clock_epoch"] is corrected_epoch
     assert "example.test/private" not in caplog.text
+
+
+async def test_motion_decoder_deadline_survives_idle_notifications():
+    schedule = aiport.MotionDecoderSchedule(100)
+    changed = asyncio.Event()
+    changed.set()
+    assert await schedule.wait(changed, 120)
+    changed.clear()
+    assert await asyncio.wait_for(schedule.wait(changed, 159.999), timeout=1)
+    assert not await schedule.wait(changed, 160)
+    assert schedule.scan_while_idle(160, tracking=False, package_due=False)
+    schedule.checked(161, tracking=True)
+    schedule.checked(161.5, camera_active=True, tracking=True)
+    assert schedule.scan_while_idle(162, tracking=True, package_due=False)
+    assert schedule.scan_while_idle(162, tracking=False, package_due=True)
+    assert not schedule.scan_while_idle(162, tracking=False, package_due=False)
+
+
+@pytest.mark.parametrize("scenario", ["silent-alarm", "brief-alarm", "courier-leaves"])
+async def test_parked_analyzer_keeps_smart_detection_and_package_followups(tmp_path, monkeypatch, scenario):
+    svc, cam = _analyzer_camera(tmp_path, camera_motion_events="auto")
+    package = scenario == "courier-leaves"
+    cam.motion_subscription = "subscribed"
+    cam.camera_motion_selected = True
+    cam.motion_video = MotionVideoBuffer()
+    svc._started_at = 90
+    now = 100
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc._handle_smart_detect_settings({"deviceID": cam.device_id, "objectTypes": ["person", "package"] if package else ["person"]})
+    cam.motion_edges.append((package, now * 1000))
+    person = Detection("person", .99, (100, 200, 200, 600), (.1, .2, .3, .8))
+    box = Detection("package", .95, (400, 600, 200, 200), (.4, .6, .6, .8))
+    object_scans, package_scans, parked = [], [], []
+
+    async def objects(_frame):
+        object_scans.append(now)
+        return [person] if now == 100 or 160 <= now <= 167 else []
+
+    async def packages(_frame, **_kwargs):
+        package_scans.append(now)
+        return [box] if now == 109 else []
+
+    async def wait_for_alarm():
+        nonlocal now
+        parked.append(now)
+        if not package and now == 100:
+            now = 160  # Advance to the safety deadline without sending an ON.
+        else:
+            svc._cameras.clear()
+
+    monkeypatch.setattr(cam.motion_video.motion_changed, "wait", wait_for_alarm)
+    monkeypatch.setattr(svc.detector, "detect", objects)
+    monkeypatch.setattr(svc.package_detector, "detect", packages)
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    samples = iter(range(100, 120) if package else range(160, 180))
+    jpeg = _make_jpeg()
+
+    async def read(_size):
+        nonlocal now
+        now = next(samples, 0)
+        if not now:
+            svc._cameras.clear()
+            return b""
+        if package and now == 101:
+            cam.motion_edges.append((False, 101_000))
+        if scenario == "brief-alarm" and now in (162, 164):
+            cam.motion_edges.append((now == 162, now * 1000))
+        return jpeg
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(aiport, "_discard_jpegs", AsyncMock())  # The fake decoder has no pipe to drain.
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    launch.assert_awaited_once()
+    leaves = [p for fn, p in (c.args for c in send.await_args_list) if fn == "EventSmartDetect" and p["edgeType"] == "leave"]
+    assert all(p["smartDetectSnapshots"] for p in leaves)
+    if package:
+        assert package_scans == [100, 104, 109]
+        assert [p["descriptors"][0]["objectType"] for p in leaves] == ["person", "package"]
+        assert len(parked) == 1 and parked[0] > 109
+    else:
+        assert object_scans[:8] == list(range(160, 168))
+        assert len(leaves) == 1 and leaves[0]["descriptors"][0]["objectType"] == "person"
+        assert parked[0] == 100 and len(parked) == 2
+        assert all(call.args[0] != "EventSmartMotion" for call in send.await_args_list)
+
+
+@pytest.mark.parametrize(("selected", "with_linger"), [(False, False), (True, False), (True, True)])
+async def test_idle_notifications_preserve_detection_and_motion_delivery(tmp_path, monkeypatch, selected, with_linger):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    cam.camera_motion_selected = selected
+    times = []
+    now = 100
+    svc._started_at = now
+
+    async def detect(frame):
+        times.append(now)
+        return []
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    gate = aiport.MotionGate()
+    pixel_checks = []
+    compare = gate.has_motion
+
+    def frame_motion(image):
+        pixel_checks.append(now)
+        return compare(image)
+
+    monkeypatch.setattr(gate, "has_motion", frame_motion)
+    monkeypatch.setattr(aiport, "MotionGate", lambda **_kwargs: gate)
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    samples = iter([
+        (100, "black", False),       # initial idle, including baseline
+        (101, "white", False),       # ignore pixel motion while known idle
+        (161, "white", False),       # periodic safety check during idle
+        (162, "white", True),        # camera alarm, even without a frame difference
+        (163, "white", True),
+        (164, "black", False),       # close at the sensor's timestamp
+        # No new notifications arrive while waiting for the wire stop. Frames still advance.
+        *((i, "black", "no edge") for i in (165, 166, 167) if with_linger),
+        (168 if with_linger else 165, "white", None),  # lost subscription; await resynchronization
+    ])
+    svc.config.aiport.onvif_motion_sources[cam.device_id] = OnvifMotionSource("http://192.0.2.1/events")
+    settings = {
+        "deviceID": cam.device_id, "enable": True,
+        "zones": {"7": {"coord": [0, 0, 0, 1000, 1000, 1000, 1000, 0]}},
+    }
+    if with_linger:
+        settings.update(lingerEventStartMSec=1000, lingerEventStopMSec=3000)
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    sent_at = []
+
+    async def send_message(function, payload):
+        sent_at.append(now * 1000)
+        return 1
+
+    send = AsyncMock(side_effect=send_message)
+    monkeypatch.setattr(svc, "_send_msg", send)
+
+    callback = asyncio.get_running_loop().create_future()
+
+    async def listen(_endpoint, observed, *, on_status, **_kwargs):
+        on_status("subscribed")
+        callback.set_result(observed)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    observed = await callback
+
+    async def read_frame(_size):
+        nonlocal now
+        sample = next(samples, None)
+        if sample is None:
+            svc._cameras.clear()
+            return b""
+        now, color, state = sample
+        if state != "no edge":
+            await observed(state, None)
+        return _make_jpeg(color)
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read_frame), stderr=None,
+        returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    try:
+        await svc._analyze_camera_loop(cam)
+    finally:
+        await svc._stop_motion_listener(cam)
+    assert cam.camera_motion_selected and cam.tracker.camera_motion is None
+    assert times == ([161, 162, 163] if selected else [100, 101, 161, 162, 163])
+    # On property loss the frame gate compares its last idle reference with the current JPEG.
+    lost_at = 168 if with_linger else 165
+    assert pixel_checks == ([161, 161, 162, 163] if selected else [100, 101, 161, 162, 163]) + [lost_at, lost_at]
+    assert cam.detector_frames == len(times)
+    assert cam.frames_analyzed == (10 if with_linger else 7)
+    assert sent_at == ([167000, 167000] if with_linger else [164000, 164000])
+    messages = [call.args for call in send.await_args_list]
+    assert [(fn, p["edgeType"], p["clockWall"], p["levels"]) for fn, p in messages] == [
+        ("EventSmartMotion", "start", 163000 if with_linger else 162000, {"7": 1}),
+        ("EventSmartMotion", "stop", 167000 if with_linger else 164000, {"7": 1}),
+    ]
+    assert cam.basic_motion_events == 1
+
+
+@pytest.mark.parametrize(
+    ("camera_clock_enabled", "clock_step_ms"), [(False, 0), (True, 0), (False, -32_000), (True, 32_000)]
+)
+async def test_onvif_clear_waits_for_the_stamped_frame(tmp_path, monkeypatch, camera_clock_enabled, clock_step_ms):
+    """An OFF that arrived before a buffered JPEG is decoded must not close that JPEG's episode."""
+    import struct
+
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    svc._started_at = 90
+    svc._clock_offset_ms = 250
+    svc.config.aiport.onvif_motion_sources[cam.device_id] = OnvifMotionSource("http://192.0.2.1/events")
+    svc._motion_policies[cam.device_id] = BasicMotionPolicy((7,))
+    notify = asyncio.get_running_loop().create_future()
+
+    async def listen(_url, state, *, on_status, **_options):
+        on_status("subscribed")
+        notify.set_result(state)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    on_state = await asyncio.wait_for(notify, 1)
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1000 + now))
+    clock = aiport.CameraClock()
+    if camera_clock_enabled:
+        svc.config.aiport.camera_clock = "ALL"
+        # A real calibrated CameraClock maps PTS 0, 1, 2 ... to monotonic 100, 101, 102 ... seconds.
+        for pts in range(3):
+            prft = struct.pack(">IIQQ", 1 << 24, 1, (2_208_988_800 + 100 + pts) << 32, pts * 90_000)
+            clock.observe(prft, (100 + pts) * 1000)
+        monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
+    image = Image.new("RGB", (320, 180), "black")
+    image.paste("white", (32, 36, 96, 144))
+    buf = BytesIO()
+    image.save(buf, "JPEG")
+    foreground = buf.getvalue()
+    idx = -1
+    capture_states = []
+    first_synced_frame = 12 if camera_clock_enabled and clock_step_ms else 4
+
+    async def read(_size):
+        nonlocal idx, now
+        idx += 1
+        if idx > first_synced_frame:
+            svc._cameras.clear()
+            return b""
+        now = 100 + idx + (8 if camera_clock_enabled else 0)
+        if idx == 2:
+            svc._clock_offset_ms += clock_step_ms
+        if camera_clock_enabled:
+            clock.frame_times.put_nowait(idx * 1000)
+        if idx == 1:
+            await on_state(True, 1_100_500)
+            if camera_clock_enabled:
+                await on_state(False, 1_103_500)  # Arrived together, but frame time is still 1_101_000.
+        if idx == 3 and clock_step_ms:
+            await on_state(True, 1_101_000)  # Delivered after the switch, but observed in the old epoch.
+        if idx == 4 and clock_step_ms:
+            await on_state(True, None)  # fresh property after resynchronizing on the new clock
+        if idx == 4 and not camera_clock_enabled and not clock_step_ms:
+            await on_state(False, 1_103_500)
+        if not idx or (clock_step_ms and 1 < idx < first_synced_frame):
+            return _make_jpeg((0, 0, 0))
+        return foreground
+
+    async def detect(_frame):
+        nonlocal now
+        capture_states.append((idx, cam.tracker.camera_motion))
+        now += .4  # Classification must not advance this frame's reported timestamp.
+        if idx == 1 or (idx == first_synced_frame and clock_step_ms):
+            return [Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))]
+        return []
+
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    update = Mock(wraps=cam.tracker.update)
+    monkeypatch.setattr(cam.tracker, "update", update)
+    try:
+        await svc._analyze_camera_loop(cam)
+    finally:
+        await svc._stop_motion_listener(cam)
+
+    events = [call.args[1] for call in send.await_args_list if call.args[0] == "EventSmartDetect"]
+    assert not cam.basic_motion_events
+    assert (events[0]["edgeType"], events[0]["clockWall"], events[0]["clockStream"]) == ("enter", 1_100_750, 10_500)
+    if clock_step_ms:
+        assert capture_states[:2] == [(0, None), (1, True)]
+        assert capture_states[2:-1] and all(level is None for _, level in capture_states[2:-1])
+        assert capture_states[-1] == (first_synced_frame, True)
+        assert [evt["edgeType"] for evt in events[:3]] == ["enter", "leave", "enter"]
+        assert (events[1]["clockWall"], events[1]["clockStream"]) == (1_101_250, 11_000)
+        assert events[1]["smartDetectSnapshots"][0]["clockBestWall"] == 1_101_250
+        assert events[2]["clockWall"] == 1_100_250 + first_synced_frame * 1000 + clock_step_ms
+        assert events[2]["descriptors"][0]["firstShownTimeMs"] == events[2]["clockWall"]
+        if not camera_clock_enabled:  # short enough for the native leave grace
+            assert events[2]["descriptors"][0]["trackerID"] == events[0]["descriptors"][0]["trackerID"]
+        first, second = update.call_args_list[:2]
+        assert second.kwargs["clock_epoch"] is not first.kwargs["clock_epoch"]
+        assert second.kwargs["frame_timeline_ms"] == 2000
+        return
+
+    assert capture_states == [(0, None), (1, True), (2, True), (3, True)]
+    assert [c.kwargs["frame_timeline_ms"] for c in update.call_args_list] == [1000, 2000, 3000]
+    assert all(c.kwargs["clock_epoch"] is update.call_args_list[0].kwargs["clock_epoch"] for c in update.call_args_list)
+    assert [c.kwargs["wall_ms"] for c in update.call_args_list] == [1_101_250, 1_102_250, 1_103_250]
+    assert [c.args[0] for c in send.await_args_list] == ["EventSmartDetect", "EventSmartDetect"]
+    _, leave = events
+    assert (leave["edgeType"], leave["clockWall"], leave["clockStream"]) == ("leave", 1_103_750, 13_500)
+    assert leave["smartDetectSnapshots"][0]["clockBestWall"] == 1_101_250
+
+
+async def test_old_motion_listener_cannot_restore_source_after_factory_reset(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    callback = asyncio.get_running_loop().create_future()
+
+    async def listen(_endpoint, observed, **_kwargs):
+        callback.set_result(observed)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    observed = await callback
+    async with svc._cameras_lock:
+        reset = asyncio.create_task(svc._factory_reset())
+        await asyncio.sleep(0)
+        assert not reset.done()
+        await observed(True, None)
+        assert not cam.camera_motion_selected
+    assert await reset == (True, True)
+    assert not svc.store.state.get("motion_alarm_cameras")
+
+
+@pytest.mark.parametrize("reason", ["retrying", "credential-unavailable", "reconnected", "deleted"])
+async def test_saved_camera_uses_frame_detection_until_subscription_recovers(tmp_path, monkeypatch, reason):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    svc.store.set_motion_source(cam.device_id, True)
+    cam.camera_motion_selected = True
+    cam.motion_video = MotionVideoBuffer()
+    svc.config.aiport.onvif_motion_sources[cam.device_id] = OnvifMotionSource("https://192.0.2.10/events", "viewer", "TEST_MOTION_PW")
+    subscribed = asyncio.get_running_loop().create_future()
+    now = 100
+    svc._started_at = 90
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+
+    async def listen(_endpoint, observed, *, on_status, **_kwargs):
+        on_status("subscribed")
+        subscribed.set_result((on_status, observed))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    if reason != "credential-unavailable":
+        monkeypatch.setenv("TEST_MOTION_PW", "fixture")
+        svc._start_motion_listener(cam)
+        notify, observe = await asyncio.wait_for(subscribed, 1)
+        await observe(False, None)
+    else:
+        monkeypatch.delenv("TEST_MOTION_PW", raising=False)
+        svc._start_motion_listener(cam)
+
+    # Two frames one second apart: a person enters while the saved alarm is unavailable.
+    person = Detection("person", .99, (100, 200, 200, 600), (.1, .2, .3, .8))
+    detect = AsyncMock(side_effect=[[], [person]])
+    publish = AsyncMock()
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(svc, "_emit_smart_event", publish)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    frames = iter(_person_entry_frames())
+    sampled = asyncio.Event()
+
+    async def read(_size):
+        nonlocal now
+        frame = next(frames, b"")
+        if not frame:
+            sampled.set()
+            await asyncio.Event().wait()
+        now += 1
+        return frame
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    parked = asyncio.Event()
+    wait_for_change = cam.motion_video.motion_changed.wait
+
+    async def wait():
+        parked.set()
+        await wait_for_change()
+
+    monkeypatch.setattr(cam.motion_video.motion_changed, "wait", wait)
+    cam.analyzer_task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        if reason != "credential-unavailable":
+            await asyncio.wait_for(parked.wait(), 1)
+            assert cam.tracker.camera_motion is False and cam.waiting_for_motion
+            if reason != "deleted":
+                notify("retrying")
+            if reason == "reconnected":
+                notify("connecting")
+                notify("subscribed")  # No property has arrived on the new subscription.
+            else:
+                await observe(None, None)
+        await asyncio.wait_for(sampled.wait(), 2)
+        assert publish.await_count == 1 and publish.await_args.args[1]["edgeType"] == "enter"
+        assert detect.await_count == 2 and not cam.waiting_for_motion
+        assert cam.motion_subscription == ("subscribed" if reason in ("reconnected", "deleted") else reason)
+        assert svc.status()["pairedCameras"][0]["motionSource"] == "frames"
+        if reason == "credential-unavailable":
+            monkeypatch.setenv("TEST_MOTION_PW", "fixture")
+            svc._start_motion_listener(cam)
+            notify, observe = await asyncio.wait_for(subscribed, 1)
+        elif reason == "retrying":
+            notify("subscribed")
+        await observe(False, None)
+        await svc._apply_motion_edges(cam, wall_ms=now * 1000, stream_ms=(now - 90) * 1000,
+                                      frame_mono_ms=now * 1000, read_mono_ms=now * 1000,
+                                      clock_epoch=cam.motion_frame_clocks[2] if cam.motion_frame_clocks else cam)
+        assert svc.status()["pairedCameras"][0]["motionSource"] == "camera"
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def _published_person_events(svc, cam, monkeypatch, next_sighting):
+    empty, occupied = _person_entry_frames()
+    person = Detection("person", .99, (100, 200, 200, 600), (.1, .2, .3, .8))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda frame: [person] if frame == occupied else []))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+
+    async def read(_size):
+        visible = await next_sighting()
+        if visible is None:
+            svc._cameras.clear()
+            return b""
+        return occupied if visible else empty
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 2)
+    assert all(c.args[0] == "EventSmartDetect" for c in send.await_args_list)
+    return [c.args[1] for c in send.await_args_list if c.args[1]["edgeType"] != "moving"]
+
+
+@pytest.mark.parametrize("source", ["off", "subscribed-without-level", "idle-mid-visit"])
+async def test_analyzer_preserves_frame_started_visit_across_split(tmp_path, monkeypatch, source):
+    svc, cam = _analyzer_camera(tmp_path, camera_motion_events="off" if source == "off" else "auto")
+    cam.tracker = SmartDetectTracker(cam.device_id, svc.snapshots, max_event_ms=10_000, stationary_timeout_ms=0)
+    if source != "off":
+        cam.motion_subscription = "subscribed"
+        cam.camera_motion_selected = True
+    now = 98
+    svc._started_at = 90
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+
+    async def next_sighting():
+        nonlocal now
+        now += 1
+        if now > 118:
+            return None
+        if now == 105 and source == "idle-mid-visit":
+            cam.motion_edges.append((False, now * 1000))
+        return 100 <= now < 110 or now in (113, 114)
+
+    edges = await _published_person_events(svc, cam, monkeypatch, next_sighting)
+    assert [(e["edgeType"], e["clockWall"]) for e in edges] == [
+        ("enter", 100_000), ("leave", 110_000), ("enter", 110_000), ("leave", 118_000),
+    ]
+    desc, = edges[-1]["descriptors"]
+    snap, = edges[-1]["smartDetectSnapshots"]
+    assert (desc["firstShownTimeMs"], desc["duration"], snap["clockBestWall"]) == (110_000, 8000, 113_000)
+
+
+@pytest.mark.parametrize("boundary_frame_ms,second_sighting_ms", [
+    (160_000, None), (160_001, None), (160_000, 160_000), (160_000, 160_500),
+], ids=["miss-at-deadline", "miss-after-deadline", "seen-at-deadline", "seen-after-deadline"])
+async def test_active_alarm_split_publishes_only_a_new_sighting(
+    tmp_path, monkeypatch, boundary_frame_ms, second_sighting_ms,
+):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    cam.tracker = SmartDetectTracker(cam.device_id, svc.snapshots, stationary_timeout_ms=0)
+    now_ms = 99_000
+    svc._started_at = 90
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now_ms / 1000, monotonic=lambda: now_ms / 1000))
+    listener = asyncio.get_running_loop().create_future()
+
+    async def listen(_endpoint, observe, *, on_status, **_kwargs):
+        on_status("subscribed")
+        listener.set_result(observe)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    observe = await asyncio.wait_for(listener, 1)
+    samples = iter([*range(99_000, 160_000, 1000), boundary_frame_ms, 160_500, 161_000])
+
+    async def next_sighting():
+        nonlocal now_ms
+        sample = next(samples, None)
+        if sample is None:
+            return None
+        now_ms = sample
+        if sample == 100_000 or sample == 161_000:
+            await observe(sample == 100_000, None)
+        return 100_000 <= sample < 160_000 or sample == second_sighting_ms
+
+    try:
+        edges = await _published_person_events(svc, cam, monkeypatch, next_sighting)
+    finally:
+        await svc._stop_motion_listener(cam)
+    trace = [
+        (e["edgeType"], e["clockWall"], [s["clockBestWall"] for s in e["smartDetectSnapshots"] or []])
+        for e in edges
+    ]
+    expected = [("enter", 100_000, []), ("leave", 160_000, [100_000])]
+    if second_sighting_ms is not None:
+        expected.extend([("enter", second_sighting_ms, []), ("leave", 161_000, [second_sighting_ms])])
+    assert trace == expected
+
+
+@pytest.mark.parametrize("reset", [False, True])
+async def test_old_stamped_off_cannot_close_a_current_camera_alarm(ordinary_camera, monkeypatch, reset):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStartMSec=0, lingerEventStopMSec=0))
+    callback = asyncio.get_running_loop().create_future()
+
+    async def listen(_url, observe, *, on_status, **_kwargs):
+        on_status("subscribed")
+        callback.set_result(observe)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    try:
+        observe = await asyncio.wait_for(callback, 1)
+        await frame(100_000)
+        if reset:
+            await svc._interrupt_motion_timeline(cam, 100_000)
+            await frame(100_100)
+        await observe(True, None)
+        await frame(101_000)
+        await observe(False, 31_000)
+        await frame(102_000)
+        assert cam.tracker.camera_motion is True and not send.await_count
+        await observe(False, None)
+        await frame(103_000)
+        assert [c.args[1]["edgeType"] for c in send.await_args_list] == ["start", "stop"]
+    finally:
+        await svc._stop_motion_listener(cam)
+
+
+async def test_unpair_stops_pipelines_when_saving_motion_source_fails(tmp_path, monkeypatch, caplog):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    svc.store.set_motion_source(cam.device_id, True)
+    other_camera = "00005E005302"
+    svc.store.set_motion_source(other_camera, True)
+    monkeypatch.setattr(svc.store, "_save_state", Mock(side_effect=OSError("read-only state")))
+    cam.motion_listener = listener = asyncio.create_task(asyncio.Event().wait())
+    cam.analyzer_task = analyzer = asyncio.create_task(asyncio.Event().wait())
+    cam.relay = SimpleNamespace(stop=AsyncMock())
+    stop_relay = cam.relay.stop
+    reply = await svc._dispatch_rpc("OnvifStreamControl", {"deviceID": cam.device_id, "streaming": False})
+    assert reply == {"status": "stopped", "usedPoints": 0} and cam.device_id not in svc._cameras
+    assert analyzer.cancelled() and listener.cancelled()
+    stop_relay.assert_awaited_once()
+    assert f"saved motion source for {cam.device_id}" in caplog.text
+
+    idle = asyncio.Event()
+
+    async def listen(_url, observe, *, on_status, **_kwargs):
+        on_status("subscribed")
+        await observe(False, None)
+        idle.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    monkeypatch.setattr(aiport.FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr(svc, "_analyze_camera_loop", lambda _: asyncio.Event().wait())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    await svc._dispatch_rpc("OnvifStreamControl", {"deviceID": cam.device_id, "streamUrl": cam.stream_url, "streaming": True})
+    try:
+        await asyncio.wait_for(idle.wait(), 1)
+        paired = svc._cameras[cam.device_id]
+        assert not paired.camera_motion_selected and not paired.waiting_for_motion
+        assert svc.store.state["motion_alarm_cameras"] == [other_camera]
+    finally:
+        await svc._dispatch_rpc("OnvifStreamControl", {"deviceID": cam.device_id, "streaming": False})
+
+
+@pytest.mark.parametrize("fail_on_cancel", [False, True])
+async def test_failed_listener_does_not_block_unpair_or_its_retry(tmp_path, fail_on_cancel):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+
+    async def listener():
+        if fail_on_cancel:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+        raise RuntimeError("listener failed")
+
+    cam.motion_listener = asyncio.create_task(listener())
+    cam.analyzer_task = analyzer = asyncio.create_task(asyncio.Event().wait())
+    cam.relay = SimpleNamespace(stop=AsyncMock())
+    stop_relay = cam.relay.stop
+    await asyncio.sleep(0)
+    try:
+        stop = {"deviceID": cam.device_id, "streaming": False}
+        first = await svc._dispatch_rpc("OnvifStreamControl", stop)
+        retry = await svc._dispatch_rpc("OnvifStreamControl", stop)
+        stop_relay.assert_awaited_once()
+        assert analyzer.cancelled() and cam.motion_listener is None
+        assert first["status"] == retry["status"] == "stopped" and not svc._retiring_cameras
+    finally:
+        analyzer.cancel()
+        await asyncio.gather(analyzer, return_exceptions=True)
+
+
+def test_off_and_unproven_saved_sources_require_a_new_alarm(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path, camera_motion_events="auto")
+    svc.store.state["motion_source_cameras"] = [cam.device_id]  # Older preview could have saved only idle.
+    svc.store.save()
+
+    def restart():
+        return AiPortService(svc.config, expected_fingerprint="0" * 64, detector=_FakeDetector()).store
+
+    store = restart()
+    assert not store.state.get("motion_alarm_cameras")
+    store.set_motion_source(cam.device_id, True)
+    assert restart().state["motion_alarm_cameras"] == [cam.device_id]
+    svc.config.aiport.camera_motion_events = "off"
+    restart()
+    svc.config.aiport.camera_motion_events = "auto"
+    assert not restart().state.get("motion_alarm_cameras")
+
+
+async def test_disqualified_motion_source_returns_to_frames(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    video = cam.motion_video = MotionVideoBuffer()
+    epoch = video.epoch
+
+    async def listen(_endpoint, observed, *, on_status, **_kwargs):
+        on_status("subscribed")
+        await observed(True, None)
+        assert cam.camera_motion_selected and video.enabled
+        on_status("ambiguous-source")
+        await observed(None, None)
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    listener = cam.motion_listener
+    await listener
+    assert svc.status()["pairedCameras"][0]["motionSource"] == "frames"
+    assert cam.device_id not in svc.store.state["motion_alarm_cameras"]
+    assert not cam.waiting_for_motion and not video.enabled and video.epoch is not epoch
+    assert [level for level, _ in cam.motion_edges] == [None]
+    svc._start_motion_listener(cam)
+    assert cam.motion_listener is listener
+
+
+async def test_onvif_pairing_lifecycle_and_controller_zone_scope(tmp_path, monkeypatch):
+    svc, _ = _analyzer_camera(tmp_path, camera_motion_events="auto")
+    svc._cameras.clear()
+    mac = "00005E005301"
+    source = OnvifMotionSource("https://192.0.2.10/events", "viewer", "TEST_MOTION_PW", "input-2")
+    svc.config.aiport.onvif_motion_sources[mac] = source
+    monkeypatch.setattr(svc, "_analyze_camera_loop", lambda cam: asyncio.Event().wait())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    callbacks = []
+    subscribed = asyncio.Event()
+    unsubscribed = asyncio.Event()
+
+    async def listen(url, callback, **kwargs):
+        assert url == source.events_url
+        kwargs.pop("on_status")("subscribed")
+        assert isinstance(kwargs.pop("resync"), asyncio.Event)
+        assert kwargs == dict(username="viewer", password="fixture", source_token="input-2")
+        callbacks.append(callback)
+        subscribed.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            unsubscribed.set()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    monkeypatch.delenv("TEST_MOTION_PW", raising=False)
+    pair = {"deviceID": mac, "streamUrl": "rtsp://192.0.2.20/test", "streaming": True}
+    rpc = svc._dispatch_rpc
+    full = [0, 0, 1000, 0, 1000, 1000, 0, 1000]
+    partial = [0, 0, 500, 0, 500, 1000, 0, 1000]
+    settings = {"deviceID": "00:00:5e:00:53:01", "enable": True, "zones": {
+        "7": {"coord": full}, "8": {"coord": partial},
+    }}
+    await rpc("ChangeSmartMotionSettings", settings)
+    await rpc("OnvifStreamControl", pair)
+    cam = svc._cameras[mac]
+    assert cam.motion_listener is None  # configured credential is missing
+    monkeypatch.setenv("TEST_MOTION_PW", "fixture")
+    await rpc("OnvifStreamControl", pair)
+    await asyncio.wait_for(subscribed.wait(), 1)
+    await rpc("OnvifStreamControl", pair)
+    assert len(callbacks) == 1
+    now = int(aiport.time.time() * 1000)
+    monkeypatch.setattr(svc, "_motion_clocks", lambda cam: (now, 10_000, now))
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now / 1000, monotonic=aiport.time.monotonic))
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(svc, "_send_msg", send)
+
+    async def episode():
+        nonlocal now
+        now += 3000
+        await callbacks[0](True, now - 2000)
+        await callbacks[0](False, now - 1000)
+        await svc._apply_motion_edges(cam, wall_ms=now, stream_ms=10_000,
+                                      frame_mono_ms=now, read_mono_ms=now, clock_epoch=cam)
+
+    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == [7]
+    await episode()
+    # A fresh service remembers only which camera supplied a verified property.
+    restarted = aiport.AiPortService(svc.config, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(restarted, "_ensure_analyzer", lambda _cam: None)
+    monkeypatch.setattr(restarted, "_start_motion_listener", lambda _cam: None)
+    monkeypatch.setattr(restarted, "_emit_camera_ready", AsyncMock())
+    await restarted._dispatch_rpc("OnvifStreamControl", pair)
+    saved = restarted.status()["pairedCameras"][0]
+    assert (saved["motionSource"], saved["onvifMotion"]) == ("frames", None)
+
+    assert [c.args[1]["levels"] for c in send.await_args_list] == [{"7": 1}, {"7": 1}]
+    assert [c.args[1]["clockStream"] for c in send.await_args_list] == [8000, 9000]
+    send.reset_mock()
+    await rpc("ChangeSmartMotionSettings", {**settings, "enable": False})
+    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == []
+    await episode()
+    await rpc("ChangeSmartMotionSettings", {**settings, "zones": {"8": {"coord": partial}}})
+    await episode()
+    send.assert_not_awaited()
+    await rpc("OnvifStreamControl", {**pair, "streaming": False})
+    assert unsubscribed.is_set()
+    assert mac not in svc.store.state["motion_alarm_cameras"]
+
+    assert mac not in svc._motion_policies
+    await rpc("UiStreamControl", pair)
+    assert svc._cameras[mac].motion_listener is None
+    await rpc("UiStreamControl", {**pair, "streaming": False})
+
+
+@pytest.fixture
+def ordinary_camera(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    svc.config.aiport.onvif_motion_sources[cam.device_id] = OnvifMotionSource("http://192.0.2.1/events")
+    now = 0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now / 1000, time=lambda: now / 1000))
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    settings = {"deviceID": cam.device_id, "enable": True, "lingerEventStartMSec": 1000,
+                "lingerEventStopMSec": 3000, "zones": {"7": {"coord": [0, 0, 1000, 0, 1000, 1000, 0, 1000]}}}
+
+    async def frame(t, *edges, epoch=cam):
+        nonlocal now
+        now = t
+        cam.motion_edges.extend(edges)
+        return await svc._apply_motion_edges(cam, wall_ms=t, stream_ms=t - 1000,
+                                             frame_mono_ms=t, read_mono_ms=t, clock_epoch=epoch)
+
+    return svc, cam, settings, send, frame
+
+
+@pytest.mark.parametrize("change", ["repeat", "disable", "partial", "linger", "exclude", "lost", "epoch", "unpair"])
+async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change):
+    svc, cam, settings, send, frame = ordinary_camera
+    rpc = svc._dispatch_rpc
+    await rpc("ChangeSmartMotionSettings", settings)
+    await frame(10_000, (True, 10_000))
+    await rpc("ChangeSmartMotionSettings", dict(settings))  # An identical RPC also preserves an open interval.
+    await frame(13_000, (False, 13_000))
+    assert cam.basic_motion.pending
+    send.assert_not_awaited()
+    partial = {"12": {"coord": [0, 0, 500, 0, 500, 1000, 0, 1000]}}
+    if change == "repeat":
+        await rpc("ChangeSmartMotionSettings", dict(settings))
+    elif change in ("disable", "partial", "linger"):
+        delta = {"disable": {"enable": False}, "partial": {"zones": partial}, "linger": {"lingerEventStopMSec": 5000}}
+        await rpc("ChangeSmartMotionSettings", {**settings, **delta[change]})
+        await rpc("ChangeSmartMotionSettings", settings)
+    elif change == "exclude":
+        await rpc("UpdateSmartDetectSettings", {"deviceID": cam.device_id, "excludeZones": partial})
+        await rpc("UpdateSmartDetectSettings", {"deviceID": cam.device_id, "excludeZones": {}})
+    elif change == "lost":
+        await frame(14_000, (None, 14_000))
+    elif change == "epoch":
+        assert await frame(14_000, epoch=object())
+    else:
+        assert await svc._retire_camera(cam.device_id)
+    await frame(16_000)
+    assert not cam.basic_motion.pending
+    if change == "repeat":
+        assert [c.args[1]["clockWall"] for c in send.await_args_list] == [11_000, 16_000]
+        assert cam.basic_motion_events == 1
+    else:
+        send.assert_not_awaited()
+        assert cam.basic_motion_events == 0
+
+
+@pytest.mark.parametrize("failure", ["start", "stop", "socket", "unpair"])
+async def test_failed_motion_pair_is_not_replayed(ordinary_camera, failure):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    await frame(10_000, (True, 10_000))
+    await frame(13_000, (False, 13_000))
+
+    async def fail(function, payload):
+        assert function == "EventSmartMotion"
+        edge = payload["edgeType"]
+        if edge == "start" and failure == "socket":
+            svc._ws = object()
+        if edge == "start" and failure == "unpair":
+            svc._cameras.pop(cam.device_id)
+        return edge != failure
+
+    send.side_effect = fail
+    await frame(16_000)
+    await frame(20_000)
+    expected = ["start", "stop"] if failure == "stop" else ["start"]
+    assert [c.args[1]["edgeType"] for c in send.await_args_list] == expected
+    assert cam.basic_motion_events == 0
+    assert not cam.basic_motion.pending
+    if failure != "unpair":
+        send.reset_mock(side_effect=True)
+        await frame(21_000, (True, 21_000))
+        await frame(23_000, (False, 23_000))
+        await frame(26_000)
+        assert [c.args[1]["clockWall"] for c in send.await_args_list] == [22_000, 26_000]
+        assert cam.basic_motion_events == 1
+
+
+async def test_policy_enable_does_not_backdate_a_basic_event(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    await frame(12_000)
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    # An ON buffered before enable and a later OFF can still inform the tracker.
+    await frame(14_000, (True, 10_000), (False, 14_000))
+    await frame(17_000)
+    send.assert_not_awaited()
+    assert not cam.basic_motion.pending
+
+
+async def test_a_started_pair_finishes_on_same_connection_after_policy_disable(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    await frame(10_000, (True, 10_000))
+    await frame(13_000, (False, 13_000))
+
+    async def deliver(function, payload):
+        if payload["edgeType"] == "start":
+            await svc._dispatch_rpc("ChangeSmartMotionSettings", {**settings, "enable": False})
+        return 1
+
+    send.side_effect = deliver
+    await frame(16_000)
+    assert [call.args[1]["edgeType"] for call in send.await_args_list] == ["start", "stop"]
+    assert cam.basic_motion_events == 1
+
+
+async def test_smart_interval_keeps_sensor_clocks_and_never_enqueues_basic(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    await frame(10_000, (True, 10_000))
+    person = Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))
+    (enter,) = cam.tracker.update([person], _make_jpeg(), wall_ms=10_200, stream_ms=9200, clock_epoch=cam)
+    await svc._emit_smart_event(cam, enter)
+    await frame(10_500, (False, 10_500))  # Shorter than the ordinary-motion start linger.
+    assert not cam.basic_motion.pending
+    await frame(14_000)
+    assert [(c.args[0], c.args[1]["edgeType"], c.args[1]["clockWall"]) for c in send.await_args_list] == [
+        ("EventSmartDetect", "enter", 10_000), ("EventSmartDetect", "leave", 10_500)
+    ]
+    assert cam.basic_motion_events == 0
 
 
 async def test_stderr_retains_only_last_4k():
@@ -2136,9 +3208,16 @@ async def test_videotoolbox_retries_with_p010_before_using_software(
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
-async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("parked", [False, True])
+async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, monkeypatch, parked):
     svc, cam = _analyzer_camera(tmp_path)
     cam.width, cam.height = 3840, 2160
+    if parked:
+        cam.motion_subscription = "subscribed"
+        cam.camera_motion_selected = True
+        cam.motion_video = MotionVideoBuffer()
+        cam.motion_video.enabled = True
+        cam.tracker.set_camera_motion(False, wall_ms=1000, stream_ms=0)
     cam.relay = svc._create_camera_relay(cam)
     encoded = await _encode_test_flv(svc.config.ffmpeg_path, "3840x2160", 1)
     launch = asyncio.create_subprocess_exec
@@ -2159,7 +3238,15 @@ async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, m
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_camera)
     try:
-        jpeg = await svc._source_snapshot(cam)
+        if parked:
+            upload = AsyncMock()
+            monkeypatch.setattr(svc, "_upload_snapshot", upload)
+            reply = await svc._handle_get_request({"what": "snapshot", "uri": "/snapshot"})
+            assert reply["statusCode"] == 200 and cam.waiting_for_motion
+            assert cam.motion_video.keyframe(0) is not None
+            jpeg = upload.await_args.args[1]
+        else:
+            jpeg = await svc._source_snapshot(cam)
         assert jpeg is not None
         with Image.open(BytesIO(jpeg)) as image:
             image.load()
@@ -2445,7 +3532,9 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         if item is None:
             svc._cameras.clear()
             return b""
-        os.write(writer, item[1])  # ffmpeg writes both outputs for every sampled frame
+        # A full-size JPEG can exceed the OS pipe capacity. FFmpeg normally writes
+        # in a separate process while the event loop drains its snapshot output.
+        await asyncio.to_thread(os.write, writer, item[1])
         return item[0]
 
     proc = SimpleNamespace(
@@ -4608,3 +5697,296 @@ async def test_analyzer_loop_passes_camera_size_to_decoder_threads(tmp_path, mon
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
     args = launched[0]
     assert args[args.index("-threads") + 1] == threads
+
+
+@pytest.mark.parametrize("mode", ["auto", "off"])
+async def test_pair_auto_or_off_without_camera_config(tmp_path, monkeypatch, mode):
+    svc, _ = _analyzer_camera(tmp_path)
+    svc._cameras.clear()
+    svc.config.aiport.camera_motion_events = mode
+    mac = "00005E005301"
+    pair = {"deviceID": mac, "streamUrl": "rtsp://viewer:sample@192.0.2.10/video", "streaming": True}
+    monkeypatch.setattr(svc, "_analyze_camera_loop", lambda _: asyncio.Event().wait())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    resolve = AsyncMock(return_value=URL("https://192.0.2.10/events"))
+    monkeypatch.setattr(aiport, "discover_events", resolve)
+
+    async def listen(resolver, callback, **kw):
+        assert await resolver(None) == URL("https://192.0.2.10/events")
+        assert (kw["username"], kw["password"]) == ("viewer", "sample")
+        kw["on_status"]("subscribed")
+        await callback(False, None)
+        await asyncio.Event().wait()
+
+    sub = AsyncMock(side_effect=listen)
+    monkeypatch.setattr(aiport, "listen_motion", sub)
+    if mode == "off":
+        svc.config.aiport.onvif_motion_sources[mac] = OnvifMotionSource("https://192.0.2.10/events")
+    await svc._dispatch_rpc("OnvifStreamControl", pair)
+    await svc._dispatch_rpc("OnvifStreamControl", pair)
+    await asyncio.sleep(0)
+    cam = svc._cameras[mac]
+    if mode == "auto":
+        resolve.assert_awaited_once_with(None, URL(pair["streamUrl"]), mac)
+        assert cam.motion_subscription == "subscribed"
+        assert not cam.motion_edges and not cam.camera_motion_selected
+        assert svc.status()["pairedCameras"][0]["motionSource"] == "frames"
+    else:
+        sub.assert_not_awaited()
+        resolve.assert_not_awaited()
+    await svc._dispatch_rpc("OnvifStreamControl", {**pair, "streaming": False})
+    await svc._dispatch_rpc("UiStreamControl", pair)
+    await asyncio.sleep(0)
+    assert svc._cameras[mac].motion_listener is None
+    await svc._dispatch_rpc("UiStreamControl", {**pair, "streaming": False})
+
+
+async def test_one_sensor_interval_across_first_recording_clock(tmp_path, monkeypatch):
+    mac = "00005E005301"
+    svc, cam = _analyzer_camera(tmp_path, device_id=mac, camera_motion_events="auto")
+    svc._started_at = 80
+    now = 100
+    cam.motion_uses_relay_clock = True
+    svc.config.aiport.onvif_motion_sources[mac] = OnvifMotionSource("http://192.0.2.10/events")
+    callback = asyncio.get_running_loop().create_future()
+
+    async def listen(_url, observe, *, on_status, **_kwargs):
+        on_status("subscribed")
+        callback.set_result(observe)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    gate = SimpleNamespace(scene_transition=False, has_motion=lambda _: True,
+                           box_has_motion=lambda _: True, box_has_foreground=lambda _: True)
+    monkeypatch.setattr(aiport, "MotionGate", lambda **_kwargs: gate)
+    vehicle = Detection("vehicle", .97, (100, 100, 300, 400), (.1, .1, .4, .5))
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda _: [vehicle] if now > 100 else []))
+    events = []
+
+    async def publish(_cam, event):
+        events.append(event)
+
+    monkeypatch.setattr(svc, "_emit_smart_event", publish)
+    svc._start_motion_listener(cam)
+    notify = await asyncio.wait_for(callback, 2)
+    first = True
+    index = 0
+    frame = _make_jpeg((195, 80, 100))
+
+    async def read(_size):
+        nonlocal first, index, now
+        while cam.frames_analyzed < index:
+            await asyncio.sleep(0)
+        now = 100 + index
+        if index == 0:
+            await notify(False, now * 1000)
+        if index == 1:
+            await notify(True, now * 1000)
+        if index == 4:
+            # Protect has just requested the relay. Its first packets are still arriving.
+            cam.relay = SimpleNamespace(
+                running=True, restarts=0,
+                current_clocks=lambda: (now * 1000, 0 if first else 2000 + (now - 106) * 1000),
+            )
+        if index == 6:
+            first = False
+        if index == 9:
+            await notify(False, now * 1000)
+        if index == 10:
+            svc._cameras.clear()
+            return b""
+        index += 1
+        return frame
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    try:
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    finally:
+        await svc._stop_motion_listener(cam)
+    assert [(e["edgeType"], e["clockWall"]) for e in events if e["edgeType"] in ("enter", "leave")] == [
+        ("enter", 101000), ("leave", 109000),
+    ]
+    assert events[-1]["smartDetectSnapshots"]
+
+
+@pytest.mark.parametrize("relay_restarts", [False, True])
+async def test_camera_alarm_across_jpeg_sampler_eof(tmp_path, monkeypatch, relay_restarts):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301")
+    now = 100
+    cam.motion_uses_relay_clock = True
+    cam.relay = SimpleNamespace(running=True, restarts=0, current_clocks=lambda: (now * 1000, (now - 80) * 1000))
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    cam.motion_subscription = "subscribed"
+    cam.motion_listener = asyncio.create_task(asyncio.Event().wait())
+    svc._motion_policies[cam.device_id] = BasicMotionPolicy((7,))
+    cam.camera_motion_selected = True
+    # While the alarm is OFF, both a decoder restart and changed pixels must stay idle.
+    # A second EOF during ON must preserve the start until the real clear.
+    samples = iter([(100, False), (101, "eof"), (103, "frame"), (104, True),
+                    (105, "eof"), (107, "frame"), (108, False), (109, "end")])
+    checkpoints = []
+
+    async def read(_size):
+        nonlocal now
+        now, state = next(samples)
+        checkpoints.append((now, cam.tracker.camera_motion, cam.detector_frames))
+        if state == "end":
+            svc._cameras.clear()
+            return b""
+        if state == "eof":
+            if now == 105 and relay_restarts:
+                cam.relay.restarts += 1
+            return b""
+        if isinstance(state, bool):
+            cam.motion_edges.append((state, now * 1000))
+        return _make_jpeg("white" if now % 2 else "black")
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    try:
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), 6)
+    finally:
+        await svc._stop_motion_listener(cam)
+    assert checkpoints[2:4] == [(103, False, 0), (104, False, 0)]
+    assert checkpoints[5][1] is True
+    assert (checkpoints[6][1] is None) == relay_restarts
+    edges = [call.args[1] for call in send.await_args_list if call.args[0] == "EventSmartMotion"]
+    assert [edge["clockWall"] for edge in edges] == ([] if relay_restarts else [104000, 108000])
+
+
+@pytest.mark.parametrize(("linger", "deliver"), [(0, True), (2000, True), (3000, False)])
+async def test_complete_pull_then_loss_before_the_next_frame(ordinary_camera, monkeypatch, linger, deliver):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStopMSec=linger))
+    await frame(10_000)
+    callback = asyncio.get_running_loop().create_future()
+
+    async def listen(_target, observe, **_kwargs):
+        callback.set_result(observe)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    receipt = 16_000
+    monkeypatch.setattr(svc, "_motion_clocks", lambda _: (receipt, receipt - 1000, receipt))
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: receipt / 1000, monotonic=lambda: receipt / 1000))
+    svc._start_motion_listener(cam)
+    observe = await asyncio.wait_for(callback, 1)
+    try:
+        await observe(True, 10_500)
+        await observe(False, 14_200)
+        receipt = 17_000
+        await observe(None, None)
+        await frame(19_000)
+    finally:
+        await svc._stop_motion_listener(cam)
+    assert [c.args[1]["edgeType"] for c in send.await_args_list] == (["start", "stop"] if deliver else [])
+
+
+async def test_ordinary_motion_serves_named_square_and_full_view(ordinary_camera, monkeypatch):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    wide = Image.new("RGB", (960, 540), "green")
+    wide.paste("red", (0, 0, 120, 540))
+    wide.paste("blue", (840, 0, 960, 540))
+    out = BytesIO()
+    wide.save(out, "JPEG")
+    cam.latest_frame = out.getvalue()
+    await frame(10_000, (True, 10_000))
+    cam.latest_frame = _make_jpeg("black")
+    await frame(12_000)
+    await frame(13_000, (False, 13_000))
+    send.assert_not_awaited()
+
+    async def send_with_cache(_fn, payload):
+        assert svc.snapshots.get(payload["motionSnapshot"])
+        assert svc.snapshots.get(payload["motionSnapshotFullFoV"])
+        return 1
+
+    send.side_effect = send_with_cache
+    await frame(16_000)
+    start, stop = [c.args[1] for c in send.await_args_list]
+    assert (start["clockWall"], stop["clockWall"]) == (11_000, 16_000)
+    assert start["clockBestWall"] == stop["clockBestWall"] == 10_000
+    assert start["clockBestMonotonic"] == stop["clockBestMonotonic"] == 9_000
+    assert start["motionSnapshot"] == stop["motionSnapshot"]
+    assert start["motionSnapshotFullFoV"] == stop["motionSnapshotFullFoV"]
+    uploaded = AsyncMock()
+    monkeypatch.setattr(svc, "_upload_snapshot", uploaded)
+    for what, expected in (("motionSnapshot", (360, 360)), ("motionSnapshotFullFoV", (640, 360))):
+        assert (start[what + "Width"], start[what + "Height"]) == expected
+        name = start[what]
+        result = await svc._handle_get_request({"what": what, "filename": name, "deviceID": cam.device_id,
+                                                "uri": "https://192.0.2.1/upload"})
+        assert result["statusCode"] == 200
+        _, data, filename = uploaded.await_args.args
+        assert name == filename
+        with Image.open(BytesIO(data)) as jpeg:
+            assert jpeg.size == expected
+            red, green, blue = jpeg.getpixel((jpeg.width // 2, jpeg.height // 2))
+            assert green > red + 50 and green > blue + 50
+            if what == "motionSnapshotFullFoV":
+                assert jpeg.getpixel((5, 5))[0] > 200 and jpeg.getpixel((jpeg.width - 5, 5))[2] > 200
+            else:
+                assert jpeg.getpixel((5, 5))[1] > 90
+
+
+@pytest.mark.parametrize(("sample_time", "pictured"), [(14_000, True), (20_000, False)])
+async def test_ordinary_short_pulse_uses_only_a_nearby_camera_frame(ordinary_camera, sample_time, pictured):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStartMSec=0, lingerEventStopMSec=0))
+    cam.latest_frame = _make_jpeg("green")
+    await frame(sample_time, (True, 13_100), (False, 13_600))
+    assert [c.args[1]["edgeType"] for c in send.await_args_list] == ["start", "stop"]
+    stop = send.await_args_list[-1].args[1]
+    assert bool(stop["motionSnapshot"]) == pictured
+    if pictured:
+        assert stop["clockBestWall"] == sample_time
+
+
+async def test_rejected_stale_clear_preserves_open_motion_preview(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStopMSec=0))
+    cam.latest_frame = _make_jpeg("green")
+    await frame(10_000, (True, 10_000))
+    await frame(11_000, (False, 9_900))  # The tracker rejects a clear before the ON.
+    await frame(13_000, (False, 13_000))
+    assert [call.args[1]["edgeType"] for call in send.await_args_list] == ["start", "stop"]
+    assert send.await_args_list[-1].args[1]["clockBestWall"] == 10_000
+
+
+async def test_delayed_motion_pair_uses_an_already_sampled_frame(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    svc.config.aiport.detect_fps = 4
+    cam.motion_subscription = "subscribed"
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStopMSec=0))
+    cam.latest_frame = _make_jpeg("green")
+    for t in range(10_000, 12_000, 250):
+        await frame(t)
+    cam.latest_frame = _make_jpeg("black")
+    await frame(12_000, (True, 10_100), (False, 11_300))
+    stop = send.await_args_list[-1].args[1]
+    assert stop["motionSnapshot"] and 10_100 <= stop["clockBestWall"] <= 11_300
+
+
+async def test_motion_preview_respects_policy_and_subscription_boundary(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    cam.motion_subscription = "subscribed"
+    await frame(10_100)
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStartMSec=0, lingerEventStopMSec=0))
+    cam.latest_frame = _make_jpeg("red")
+    await frame(10_000)  # Buffered before the controller enabled basic motion.
+    cam.latest_frame = b""
+    await frame(11_000, (True, 10_200), (False, 10_400))
+    assert not send.await_args_list[-1].args[1]["motionSnapshot"]
+    cam.latest_frame = _make_jpeg("blue")
+    await frame(14_000, (True, 13_100), (False, 13_600), (None, 13_800))
+    assert not send.await_args_list[-1].args[1]["motionSnapshot"]
+    await frame(14_400, (None, 14_050), (True, 14_100))
+    await frame(15_500, (False, 15_400))
+    assert send.await_args_list[-1].args[1]["clockBestWall"] == 14_400

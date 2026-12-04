@@ -331,6 +331,27 @@ DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
 
 
+@dataclass(frozen=True)
+class OnvifMotionSource:
+    events_url: str
+    username: str = ""
+    password_env: str = ""
+    source_token: str = ""
+
+    def __post_init__(self) -> None:
+        from .onvif_events import onvif_endpoint_url
+
+        if not all(isinstance(v, str) for v in (
+            self.events_url, self.username, self.password_env, self.source_token
+        )):
+            raise ValueError("ONVIF motion source fields must be strings")
+        onvif_endpoint_url(self.events_url)
+        if self.password_env and (
+            not self.username or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.password_env)
+        ):
+            raise ValueError("password_env requires a username and an environment variable name")
+
+
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -354,6 +375,8 @@ class AiPortConfig:
     detector_threads: int = 2
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
+    camera_motion_events: str = "off"
+    onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
@@ -947,12 +970,34 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
     return parsed
 
 
+def _parse_onvif_motion_sources(raw: Any) -> dict[str, OnvifMotionSource]:
+    if not isinstance(raw, dict):
+        raise ValueError("aiport.onvif_motion_sources must map paired camera MACs to source settings")
+    parsed: dict[str, OnvifMotionSource] = {}
+    for mac, settings in raw.items():
+        key = normalize_mac(str(mac))
+        if key in parsed or not isinstance(settings, dict):
+            raise ValueError(f"Invalid or duplicate ONVIF motion source for {mac!r}")
+        try:
+            parsed[key] = OnvifMotionSource(**settings)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid aiport.onvif_motion_sources entry for {mac!r}: {exc}") from exc
+    return parsed
+
+
 def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
     for key, value in data.items():
         if hasattr(obj, key) and value is not None:
             current = getattr(obj, key)
             if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
                 setattr(obj, key, _parse_cameras(value))
+            elif isinstance(obj, AiPortConfig) and key == "camera_motion_events":
+                mode = "off" if value is False else value
+                if mode not in ("auto", "off"):
+                    raise ValueError("aiport.camera_motion_events must be auto or off")
+                obj.camera_motion_events = mode
+            elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
+                obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
             elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
                 setattr(obj, key, _parse_vehicles(value))
             elif isinstance(current, Path):

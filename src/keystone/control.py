@@ -146,10 +146,26 @@ class DeviceStateStore:
         new_state.pop("management", None)
         new_state.pop("credential", None)
         new_state.pop("protectFaceRecognitionUpdatedAtMs", None)
+        new_state.pop("motion_alarm_cameras", None)
         # Persist before publishing: a failed write must not leave RAM unadopted while disk
         # still holds the adopted identity.
         self._save_state(new_state)
         self.state = new_state
+
+    def set_motion_source(self, key: str, selected: bool) -> None:
+        known = set(self.state.get("motion_alarm_cameras", ()))
+        if (key in known) == selected:
+            return
+        if selected:
+            known.add(key)
+            state = {**self.state, "motion_alarm_cameras": sorted(known)}
+            self._save_state(state)
+            self.state = state
+        else:
+            known.remove(key)
+            # An immediate re-pair still needs a new ON if the disk is unavailable.
+            self.state["motion_alarm_cameras"] = sorted(known)
+            self.save()
 
     def save(self) -> None:
         self._save_state(self.state)
