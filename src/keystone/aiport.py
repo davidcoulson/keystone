@@ -1295,7 +1295,9 @@ class AiPortService:
                 autoclose=True,
                 autoping=True,
             )
-        async with ws:
+        # aiohttp < 3.11 responses lack __aenter__; the old context manager only closed the socket.
+        async with contextlib.AsyncExitStack() as stack:
+            stack.push_async_callback(ws.close)
             async with self._lock:
                 superseded = generation != self._adoption_generation
                 if not superseded:

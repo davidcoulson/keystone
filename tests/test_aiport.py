@@ -2993,8 +2993,11 @@ async def test_connect_once_times_out_a_stalled_handshake(tmp_path: Path, monkey
             self.closed = True
 
     svc._session = _StalledSession()  # type: ignore[assignment]
+    task = asyncio.create_task(svc._connect_once())
+    done, _ = await asyncio.wait({task}, timeout=2)
+    assert task in done, "_connect_once still waiting on a stalled handshake"
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(svc._connect_once(), timeout=2)
+        task.result()
     assert svc.connected is False
     await svc.stop()
 
