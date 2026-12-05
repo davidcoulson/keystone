@@ -151,6 +151,8 @@ FACE_SCAN_INTERVAL_S = 1.5
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
+# The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
+WS_HANDSHAKE_TIMEOUT_S = 30.0
 # AI Port LPR runs at most this often per camera while a vehicle is visible.
 LPR_MIN_INTERVAL_S = 1.5
 LPR_MOTION_INTERVAL_S = 2.5
@@ -1284,14 +1286,16 @@ class AiPortService:
         handlers: set[asyncio.Task[None]] = set()
         time_sync_task: asyncio.Task[None] | None = None
 
-        async with self._session.ws_connect(
-            url,
-            protocols=("secure_transfer",),
-            headers=headers,
-            heartbeat=20,
-            autoclose=True,
-            autoping=True,
-        ) as ws:
+        async with asyncio.timeout(WS_HANDSHAKE_TIMEOUT_S):
+            ws = await self._session.ws_connect(
+                url,
+                protocols=("secure_transfer",),
+                headers=headers,
+                heartbeat=20,
+                autoclose=True,
+                autoping=True,
+            )
+        async with ws:
             async with self._lock:
                 superseded = generation != self._adoption_generation
                 if not superseded:
