@@ -286,6 +286,7 @@ class _FlvChannelSink:
     bytes_sent: int = 0
     next_connect_mono: float = 0.0
     backoff: float = 1.0
+    stalled_since_mono: float = 0.0
     connect_task: asyncio.Task[None] | None = None
     closed: bool = False
 
@@ -411,6 +412,7 @@ class FlvStreamRelay:
         self._avc_sequence: bytes | None = None
         self._aac_sequence: bytes | None = None
         self._keyframe: tuple[int, bytes] | None = None
+        self._keyframe_at = 0.0
         self._gop: list[tuple[int, bytes]] = []
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
@@ -502,18 +504,25 @@ class FlvStreamRelay:
             subscription.close(source_ended=True)
         self._avc_sequence = self._aac_sequence = None
         self._keyframe = None
+        self._keyframe_at = 0.0
         self._gop = []
         self._media_changed.set()
 
-    async def snapshot_keyframe_flv(self, timeout: float = 2.0) -> bytes | None:
-        """Return the latest IDR and AVC configuration as a video-only FLV."""
+    async def snapshot_keyframe_flv(
+        self, timeout: float = 2.0, *, max_age: float = 10.0,
+    ) -> bytes | None:
+        """Return a fresh IDR and AVC configuration as a video-only FLV."""
         self._snapshot_waiters += 1
         try:
             if not self._stopped:
                 self.start()
             async with asyncio.timeout(timeout):
                 while not self._stopped and not self.avc_incompatible:
-                    if self._keyframe is not None and self._avc_sequence is not None:
+                    if (
+                        self._keyframe is not None
+                        and self._avc_sequence is not None
+                        and time.monotonic() - self._keyframe_at <= max_age
+                    ):
                         ts_ms, wire = self._keyframe
                         return (
                             _local_header(_FLV_VIDEO)
@@ -584,6 +593,7 @@ class FlvStreamRelay:
         sink.writer = None
         sink.reader = None
         sink.initialized = False
+        sink.stalled_since_mono = 0.0
         if writer is not None and not writer.is_closing():
             with contextlib.suppress(Exception):
                 writer.close()
@@ -595,6 +605,7 @@ class FlvStreamRelay:
         sink.writer = None
         sink.reader = None
         sink.initialized = False
+        sink.stalled_since_mono = 0.0
         if writer is not None and not writer.is_closing():
             with contextlib.suppress(Exception):
                 writer.close()
@@ -659,6 +670,7 @@ class FlvStreamRelay:
             sink.writer = writer
             sink.initialized = False
             sink.backoff = 1.0
+            sink.stalled_since_mono = 0.0
         except asyncio.CancelledError:
             if writer is not None and not writer.is_closing():
                 writer.close()
@@ -686,6 +698,7 @@ class FlvStreamRelay:
             sink.initialized = False
             sink.next_connect_mono = 0.0
             sink.backoff = 1.0
+            sink.stalled_since_mono = 0.0
             if writer is not None:
                 if not writer.is_closing():
                     writer.close()
@@ -854,30 +867,43 @@ class FlvStreamRelay:
             if not self._stopped:
                 await asyncio.sleep(delay)
 
-    async def _write_to_sink(self, sink: _FlvChannelSink, data: bytes, *, flush: bool = False) -> bool:
+    def _write_to_sink(self, sink: _FlvChannelSink, data: bytes) -> bool:
         writer = sink.writer
         if writer is None or sink.closed:
             return False
         if writer.is_closing() or (sink.reader is not None and sink.reader.at_eof()):
             self._drop_sink_connection(sink, reason="FLV ingest socket closed by Protect", delay=0.5)
             return False
-        if writer.transport.get_write_buffer_size() > MAX_SINK_WRITE_BUFFER:
+        transport = writer.transport
+        if transport is None:
+            self._drop_sink_connection(sink, reason="FLV ingest socket closed by Protect", delay=0.5)
+            return False
+        if transport.get_write_buffer_size() > MAX_SINK_WRITE_BUFFER:
             self._drop_sink_connection(sink, reason="FLV ingest socket stalled (write buffer full)")
             return False
         try:
             writer.write(data)
             sink.bytes_sent += len(data)
             self.bytes_sent += len(data)
-            if flush or writer.transport.get_write_buffer_size() >= 65536:
-                await asyncio.wait_for(writer.drain(), timeout=2.0)
+            buffered = transport.get_write_buffer_size()
+            if buffered > MAX_SINK_WRITE_BUFFER:
+                self._drop_sink_connection(sink, reason="FLV ingest socket stalled (write buffer full)")
+                return False
+            if buffered >= 65536:
+                now = time.monotonic()
+                if sink.stalled_since_mono == 0.0:
+                    sink.stalled_since_mono = now
+                elif now - sink.stalled_since_mono >= 2.0:
+                    self._drop_sink_connection(sink, reason="FLV ingest socket stalled (write buffer full)")
+                    return False
+            else:
+                sink.stalled_since_mono = 0.0
             return True
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             self._drop_sink_connection(sink, reason=f"{type(exc).__name__}: {exc}")
             return False
 
-    async def _bootstrap_sink(
+    def _bootstrap_sink(
         self,
         sink: _FlvChannelSink,
         *,
@@ -909,7 +935,7 @@ class FlvStreamRelay:
         for _tag_ts, tag_wire in gop_tags:
             chunks.append(tag_wire)
 
-        if not await self._write_to_sink(sink, b"".join(chunks), flush=True):
+        if not self._write_to_sink(sink, b"".join(chunks)):
             return False
         sink.initialized = True
         sink.last_sync_mono = now_mono
@@ -1090,25 +1116,25 @@ class FlvStreamRelay:
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
                             fixed = _rewrite_metadata_stream_name(data, sink.stream_name)
-                            await self._write_to_sink(
-                                sink, build_flv_tag(_FLV_SCRIPT, fixed, ts_ms), flush=True
+                            self._write_to_sink(
+                                sink, build_flv_tag(_FLV_SCRIPT, fixed, ts_ms)
                             )
                     continue
 
                 if tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x00:
                     cached_avc_seq = normalize_avc_sequence_header(data)
-                    if cached_avc_seq != self._avc_sequence:
+                    if data != self._avc_sequence:
                         self._keyframe = None
+                        self._keyframe_at = 0.0
                         gop_tags = []
                         gop_bytes = 0
                         self._gop = []
-                    self._avc_sequence = cached_avc_seq
-                    std_seq = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms, extended=False)
-                    seq_wire = std_seq + build_extended_trailer(ts_ms)
-                    self._publish_local(tag_type, std_seq)
+                    self._avc_sequence = data
+                    self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False))
+                    seq_wire = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
-                            await self._write_to_sink(sink, seq_wire, flush=True)
+                            self._write_to_sink(sink, seq_wire)
                     continue
 
                 if (
@@ -1124,7 +1150,7 @@ class FlvStreamRelay:
                     self._publish_local(tag_type, std_seq)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
-                            await self._write_to_sink(sink, seq_wire, flush=True)
+                            self._write_to_sink(sink, seq_wire)
                     continue
 
                 now_mono = time.monotonic()
@@ -1149,48 +1175,10 @@ class FlvStreamRelay:
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
 
-                # Clear GOP cache on a new IDR before bootstrapping joining sinks so they never
-                # receive both the previous GOP and the new keyframe back-to-back.
-                if is_keyframe:
-                    gop_tags = []
-                    gop_bytes = 0
-
-                any_active = False
-                for sink in list(self._sinks.values()):
-                    if sink.closed:
-                        continue
-                    if sink.writer is None:
-                        self._maybe_start_sink_connect(sink)
-                        continue
-                    if not sink.initialized:
-                        if cached_avc_seq is None or (not is_keyframe and not gop_tags):
-                            continue
-                        ok = await self._bootstrap_sink(
-                            sink,
-                            ext_head=ext_head,
-                            cached_metadata=cached_metadata,
-                            cached_avc_seq=cached_avc_seq,
-                            cached_aac_seq=cached_aac_seq,
-                            gop_tags=gop_tags,
-                            ts_ms=ts_ms,
-                            now_mono=now_mono,
-                        )
-                        if not ok:
-                            continue
-                    elif is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
-                        sync_wire = build_clock_sync_tag(ts_ms, wall_ms)
-                        if not await self._write_to_sink(sink, sync_wire):
-                            continue
-                        sink.last_sync_mono = now_mono
-
-                    if await self._write_to_sink(sink, raw_wire, flush=is_keyframe):
-                        any_active = True
-
-                self.running = any_active and bool(self._sinks)
-
                 if is_keyframe:
                     gop_tags = [(ts_ms, raw_wire)]
                     self._keyframe = gop_tags[0]
+                    self._keyframe_at = now_mono
                     self._media_changed.set()
                     gop_bytes = len(raw_wire)
                 elif gop_tags:
@@ -1204,6 +1192,39 @@ class FlvStreamRelay:
                 self._gop = gop_tags
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     self._publish_local(tag_type, std_wire)
+
+                any_active = False
+                for sink in list(self._sinks.values()):
+                    if sink.closed:
+                        continue
+                    if sink.writer is None:
+                        self._maybe_start_sink_connect(sink)
+                        continue
+                    if not sink.initialized:
+                        if cached_avc_seq is None or not gop_tags:
+                            continue
+                        ok = self._bootstrap_sink(
+                            sink,
+                            ext_head=ext_head,
+                            cached_metadata=cached_metadata,
+                            cached_avc_seq=cached_avc_seq,
+                            cached_aac_seq=cached_aac_seq,
+                            gop_tags=gop_tags[:-1],
+                            ts_ms=ts_ms,
+                            now_mono=now_mono,
+                        )
+                        if not ok:
+                            continue
+                    elif is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
+                        sync_wire = build_clock_sync_tag(ts_ms, wall_ms)
+                        if not self._write_to_sink(sink, sync_wire):
+                            continue
+                        sink.last_sync_mono = now_mono
+
+                    if self._write_to_sink(sink, raw_wire):
+                        any_active = True
+
+                self.running = any_active and bool(self._sinks)
         finally:
             await terminate_process(proc)
             self._proc = None

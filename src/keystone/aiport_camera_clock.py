@@ -58,6 +58,7 @@ class CameraClock:
     def probe_output_args(probe_fd: int) -> list[str]:
         return [
             "-map", "0:v:0", "-c:v", "copy",
+            "-avoid_negative_ts", "make_non_negative",
             "-movflags", "+empty_moov+frag_every_frame",
             "-video_track_timescale", str(VIDEO_TIMESCALE), "-write_prft", "wallclock",
             "-flush_packets", "1", "-f", "mp4", f"pipe:{probe_fd}",

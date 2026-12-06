@@ -2261,7 +2261,11 @@ class AiPortService:
         proc = None
         try:
             relay = self._local_flv_relay(cam)
-            keyframe = await relay.snapshot_keyframe_flv() if relay is not None else None
+            keyframe = (
+                await relay.snapshot_keyframe_flv(max_age=LIVE_FRAME_MAX_AGE_S)
+                if relay is not None
+                else None
+            )
             input_args = (
                 ["-f", "flv", "-i", "pipe:0"] if keyframe is not None
                 else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
@@ -2270,11 +2274,11 @@ class AiPortService:
                 self.config.ffmpeg_path, "-nostdin", "-loglevel", "error",
                 *input_args, "-map", "0:v:0", "-frames:v", "1", "-q:v", "2",
                 "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                stdin=asyncio.subprocess.PIPE if keyframe is not None else None,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                **({"stdin": asyncio.subprocess.PIPE} if keyframe is not None else {}),
             )
             async with asyncio.timeout(SOURCE_SNAPSHOT_TIMEOUT_S):
-                data, err = await (proc.communicate(keyframe) if keyframe is not None else proc.communicate())
+                data, err = await proc.communicate(keyframe)
             if proc.returncode == 0 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
                 return data
             tail = " | ".join(err.decode(errors="replace").strip().splitlines()[-3:])
@@ -2408,13 +2412,16 @@ class AiPortService:
             await join_cancelled_task(task)
         await self._flush_audio_leave(cam)
 
+    def _camera_clocks(self, cam: PairedCameraState, now_mono: float) -> tuple[int, int]:
+        if cam.relay is not None and not getattr(cam.relay, "avc_incompatible", False):
+            return cam.relay.current_clocks()
+        wall_ms = int(time.time() * 1000) + self._clock_offset_ms
+        stream_ms = int((now_mono - self._started_at) * 1000)
+        return wall_ms, stream_ms
+
     def _audio_clocks(self, cam: PairedCameraState) -> tuple[int, int, int]:
         now_mono = time.monotonic()
-        if cam.relay is not None:
-            wall_ms, stream_ms = cam.relay.current_clocks()
-        else:
-            wall_ms = int(time.time() * 1000) + self._clock_offset_ms
-            stream_ms = int((now_mono - self._started_at) * 1000)
+        wall_ms, stream_ms = self._camera_clocks(cam, now_mono)
         return wall_ms, stream_ms, int(now_mono * 1000)
 
     async def _emit_audio_event(
@@ -2609,6 +2616,8 @@ class AiPortService:
 
             proc: asyncio.subprocess.Process | None = None
             relay = self._local_flv_relay(cam)
+            if relay is not None and not relay.audio_active:
+                relay = None
             local = relay.subscribe_local(video=False, audio=True) if relay is not None else None
             feeder = None
             got_audio = False
@@ -2635,9 +2644,9 @@ class AiPortService:
                 ]
                 proc = await asyncio.create_subprocess_exec(
                     *args,
+                    stdin=asyncio.subprocess.PIPE if local is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
-                    **({"stdin": asyncio.subprocess.PIPE} if local is not None else {}),
                 )
                 if local is not None:
                     assert proc.stdin is not None
@@ -3191,10 +3200,10 @@ class AiPortService:
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 proc = await asyncio.create_subprocess_exec(
                     *args,
+                    stdin=asyncio.subprocess.PIPE if local is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     **({"pass_fds": pass_fds} if pass_fds else {}),
-                    **({"stdin": asyncio.subprocess.PIPE} if local is not None else {}),
                 )
                 if local is not None:
                     assert proc.stdin is not None
@@ -3255,11 +3264,7 @@ class AiPortService:
                         sampled_ms = (frames_this_run - 1) * 1000 / detect_fps
                         cam.analyzer_timeline_ms = run_timeline_start_ms + max(sampled_ms, read_wait_ms)
                         # Stamp this frame before inference can advance the relay clock.
-                        if cam.relay is not None:
-                            wall_ms, stream_ms = cam.relay.current_clocks()
-                        else:
-                            wall_ms = int(time.time() * 1000) + self._clock_offset_ms
-                            stream_ms = int((now_mono - self._started_at) * 1000)
+                        wall_ms, stream_ms = self._camera_clocks(cam, now_mono)
                         read_wall_ms = wall_ms
                         clock_epoch = None
                         media_clock = camera_clock
