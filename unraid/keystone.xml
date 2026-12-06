@@ -8,7 +8,7 @@
   <Shell>bash</Shell>
   <Privileged>false</Privileged>
   <Support>https://github.com/seeARMS/keystone/issues</Support>
-  <Project>https://github.com/seeARMS/keystone</Project>
+  <Project>https://keystone.armstr.ng</Project>
   <Overview>A free, virtual AI Key and AI Port for UniFi Protect. Keystone brings plain-English Find Anything search, event descriptions, speech transcripts, license plate reading, face recognition, Enhance Face, and smart detections for third-party cameras into Protect.&#xD;
 &#xD;
 Give the container its own IP address on your LAN (Network Type br0 with a fixed IP), since Protect expects Keystone's ports, including 443 and 8080, at one address. Set your Protect controller's IP below, pick which features you want, then adopt the AI Key in UniFi Protect under UniFi Devices and enable Basic Understanding (on Protect 7.4+, toggle Basic Understanding Off then On and click Apply Changes, or use Selected Only; on Protect 7.3, enable Basic Object Recognition, AI Summary, and Speech-to-Text) under Protect → Settings → Intelligence.&#xD;

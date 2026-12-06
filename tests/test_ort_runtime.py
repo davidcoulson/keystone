@@ -581,9 +581,10 @@ def test_create_onnx_session_silent_cpu_fallback_label(
 @pytest.mark.parametrize(
     ("spec", "devices", "target", "fell_back"),
     [
-        ("AUTO:GPU,CPU", ["CPU"], "CPU", True),
-        ("AUTO:NPU,GPU,CPU", ["CPU"], "CPU", True),
-        ("AUTO", ["CPU"], "CPU", True),
+        # Without an accelerator, AUTO uses ORT's CPU provider, not OpenVINO's CPU plugin (#235).
+        ("AUTO:GPU,CPU", ["CPU"], None, True),
+        ("AUTO:NPU,GPU,CPU", ["CPU"], None, True),
+        ("AUTO", ["CPU"], None, True),
         ("CPU", ["CPU"], "CPU", False),
         ("GPU", ["CPU"], None, True),
         ("NPU", ["CPU", "GPU"], None, True),
@@ -695,8 +696,10 @@ def test_openvino_clip_retries_real_input_and_reuses_cpu_session(monkeypatch, tm
         return [np.full((1, CLIP_DIM), value, dtype=np.float32)]
 
     monkeypatch.setattr(env.module.InferenceSession, "run", run)
-    monkeypatch.setattr(env.module.InferenceSession, "get_inputs",
-                        lambda _: [types.SimpleNamespace(name=input_name)])
+    monkeypatch.setattr(
+        env.module.InferenceSession, "get_inputs",
+        lambda _: [types.SimpleNamespace(name=input_name, type="tensor(int64)", shape=["batch", "sequence"])],
+    )
     clip = ClipOnnxEmbedder(
         EmbeddingsConfig(model_dir=str(tmp_path)),
         acceleration=AccelerationConfig(provider="openvino", openvino_device="AUTO:GPU,CPU"),
@@ -901,10 +904,13 @@ async def test_clip_embedder_provider_status_and_unload(
         class _Del:
             def get_inputs(self) -> list[Any]:
                 return (
-                    [types.SimpleNamespace(name="input_ids")]
+                    [types.SimpleNamespace(name="input_ids", type="tensor(int64)", shape=["batch", "sequence"])]
                     if is_text
-                    else [types.SimpleNamespace(name="pixel_values")]
+                    else [types.SimpleNamespace(name="pixel_values", shape=["batch", 3, 224, 224])]
                 )
+
+            def get_outputs(self) -> list[Any]:
+                return [types.SimpleNamespace(name="text_embeds" if is_text else "image_embeds")]
 
             def run(self, _outputs: Any, feeds: dict[str, Any]) -> list[np.ndarray]:
                 if is_text:
@@ -1264,7 +1270,7 @@ async def test_runtime_status_includes_acceleration_report(
         assert acc["openvinoDevices"] == [{"id": "CPU", "name": "Intel CPU"}]
         assert acc["hardware"]["videoDecode"] == {"ready": True, "backend": "vaapi", "device": node.path}
         assert "intel-opencl-icd" in acc["diagnostics"][0]
-        assert acc["activeProviders"]["embeddingsVision"] == f"{OPENVINO_EP}(CPU)"
+        assert acc["activeProviders"]["embeddingsVision"] == CPU_EP
         fallback = acc["fallbacks"]["clip:vision"]
         assert fallback["requestedProvider"] == f"{OPENVINO_EP}(AUTO:NPU,GPU,CPU)"
         assert "no accelerator matching" in fallback["reason"]
@@ -1647,6 +1653,8 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
     class _FakeInput:
         def __init__(self, name: str) -> None:
             self.name = name
+            self.type = "tensor(int64)"
+            self.shape = ["batch", "sequence"]
 
     class _FakeSess:
         def __init__(self, name: str, finite: bool) -> None:
@@ -1929,16 +1937,23 @@ def test_cpu_model_override_does_not_disable_other_coreml_models(monkeypatch):
         assert provider == expected
 
 
-@pytest.mark.parametrize("mode", ["coreai", "cpu", "disabled", "startup_failure", "runtime_failure"])
-async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, mode):
+@pytest.mark.parametrize("mode", ["coreai", "cpu", "disabled", "startup_failure", "runtime_failure", "laion"])
+async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, caplog, mode):
     class Cpu:
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="image" if mode == "laion" else "pixel_values",
+                                          shape=["batch", 3, 224, 224])]
+
+        def get_outputs(self):
+            return [types.SimpleNamespace(name="embedding" if mode == "laion" else "image_embeds")]
+
         def run(self, _outputs, inputs):
             return [np.ones((len(next(iter(inputs.values()))), CLIP_DIM), dtype=np.float32)]
 
     class CoreAI:
         def __init__(self, model, python):
-            if mode in {"cpu", "disabled"}:
-                pytest.fail("Launched Core AI despite CPU-only settings")
+            if mode in {"cpu", "disabled", "laion"}:
+                pytest.fail("Launched Core AI with incompatible settings")
             assert model == tmp_path / "image_encoder.aimodel"
             assert python == "/opt/coreai/bin/python"
             if mode == "startup_failure":
@@ -1956,6 +1971,7 @@ async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, mode):
     monkeypatch.setattr("keystone.embedder.CoreAIVisionSession", CoreAI)
     emb = ClipOnnxEmbedder(
         EmbeddingsConfig(
+            model="laion-vit-l-14" if mode == "laion" else "openai-vit-l-14",
             model_dir=str(tmp_path),
             coreai_vision_model=str(tmp_path / "image_encoder.aimodel"),
             coreai_python="/opt/coreai/bin/python",
@@ -1968,6 +1984,8 @@ async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, mode):
     emb._ready = True
     initial = COREAI_PROVIDER if mode in {"coreai", "runtime_failure"} else CPU_EP
     assert emb.active_provider == initial
+    if mode == "laion":
+        assert "Core AI CLIP does not support laion-vit-l-14; using ONNX vision" in caplog.text
     try:
         vectors = await emb.embed_images_batch([_make_jpeg(), b"invalid JPEG", _make_jpeg()])
         assert vectors[1] is None
@@ -2313,7 +2331,13 @@ def test_stale_gpu_failure_after_recovery_runs_on_cpu(monkeypatch):
     assert _cpu_calls(env) == 1
 
 
-def test_clip_vision_keeps_batch_of_one_while_migraphx_is_on_cpu(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("model", "input_name", "output_name"),
+    [("openai", "pixel_values", "image_embeds"), ("laion", "image", "embedding")],
+)
+def test_clip_vision_keeps_batch_of_one_while_migraphx_is_on_cpu(
+    monkeypatch, tmp_path, model, input_name, output_name,
+):
     session, env, state, ep = _flaky_gpu_session(monkeypatch, "migraphx")
     state.full = True
     session.run(None, {})
@@ -2321,11 +2345,18 @@ def test_clip_vision_keeps_batch_of_one_while_migraphx_is_on_cpu(monkeypatch, tm
     batches = []
     cpu = session.wrapped
     monkeypatch.setattr(
-        cpu, "run", lambda _outputs, feeds: batches.append(len(feeds["pixel_values"])) or [
-            np.ones((len(feeds["pixel_values"]), CLIP_DIM), dtype=np.float32)
-        ],
+        cpu, "get_inputs",
+        lambda: [types.SimpleNamespace(name=input_name, shape=["batch", 3, 224, 224])],
     )
-    emb = ClipOnnxEmbedder(EmbeddingsConfig(model_dir=str(tmp_path)))
+    monkeypatch.setattr(cpu, "get_outputs", lambda: [types.SimpleNamespace(name=output_name)])
+
+    def run(outputs, feeds):
+        assert outputs == [output_name]
+        batches.append(len(feeds[input_name]))
+        return [np.ones((len(feeds[input_name]), CLIP_DIM), dtype=np.float32)]
+
+    monkeypatch.setattr(cpu, "run", run)
+    emb = ClipOnnxEmbedder(EmbeddingsConfig(model=model, model_dir=str(tmp_path)))
     emb._vision_sess = session
     # The session can return to MIGraphX between choosing the batch size and running it,
     # and a new input shape there means a slow compile.

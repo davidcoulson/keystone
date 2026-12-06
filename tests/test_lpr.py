@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import io
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,9 @@ def _is_num(v: Any) -> bool:
 def validate_attribute_schema(attrs: dict[str, Any]) -> None:
     assert isinstance(attrs, dict)
     allowed = {"matchedName", "namesTopK", "objectType", "topKCandidate", "color", "vehicleType"}
+    if attrs["objectType"] == "licensePlate":
+        allowed.add("confidence")
+        assert _is_int(attrs["confidence"]) and 0 <= attrs["confidence"] <= 100
     assert set(attrs) <= allowed, set(attrs) - allowed
     assert isinstance(attrs["matchedName"], str) and attrs["matchedName"]
     assert attrs["objectType"] in {"vehicle", "licensePlate"}
@@ -169,7 +173,9 @@ def test_build_lpr_inference_payload_matches_protect_schema():
     assert veh["color"] == {"val": "gray", "confidence": 75}
     assert "color" not in payload["lprAttrs"]["920001"]
     assert payload["lprAttrs"]["920001"]["objectType"] == "licensePlate"
+    assert payload["lprAttrs"]["920001"]["confidence"] == 92
     assert payload["lprAttrs"]["920002"]["matchedName"] == "7TRJ921"
+    assert payload["lprAttrs"]["920002"]["confidence"] == 81
 
     # Multipart image keys == str(plate tracker) and never collide with face (910_000+) keys
     assert [name for name, _ in images] == ["920001", "920002"]
@@ -565,7 +571,10 @@ def _lpr_worker(tmp_path: Path, plates: list[PlateDetection], *, native: bool = 
     return worker, fake, vision
 
 
-async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(tmp_path: Path):
+async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.DEBUG, logger="keystone.worker")
     received: list[dict[str, Any]] = []
 
     async def handler(request: web.Request) -> web.Response:
@@ -609,6 +618,11 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(t
     lpr = json.loads(parts["lpr"]["data"])
     assert ram["eventId"] == lpr["eventId"] == "evt-lpr-1"
     assert ram["cameraId"] == lpr["cameraId"] == "gate"
+    assert [
+        message
+        for logger, level, message in caplog.record_tuples
+        if logger == "keystone.worker" and level == logging.DEBUG and message.startswith("LPR callback ")
+    ] == [f"LPR callback event=evt-lpr-1 cam=gate payload={parts['lpr']['data'].decode()}"]
     validate_lpr_inference_schema(lpr)
     assert lpr["lprAttrs"]["12345"]["matchedName"] == "ABC1234"
     assert lpr["lprAttrs"]["12345"]["objectType"] == "vehicle"
@@ -616,6 +630,7 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(t
     assert lpr["lprAttrs"]["12345"]["color"] == {"val": "gray", "confidence": 75}
     assert lpr["lprAttrs"]["12345"]["vehicleType"] == {"val": "car", "confidence": 75}
     assert lpr["lprAttrs"]["920001"]["objectType"] == "licensePlate"
+    assert lpr["lprAttrs"]["920001"]["confidence"] == 93
     # LPR scanned the vehicle region, and the known plate named the VLM subject
     assert fake.frames[0][2] == [(12345, pytest.approx((0.2, 0.25, 0.7, 0.85)))]
     assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
@@ -625,7 +640,8 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(t
     }  # fmt: skip
 
 
-async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path):
+async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG, logger="keystone.worker")
     calls: list[dict[str, Any]] = []
 
     async def capture(url, payload, images=None, extra_json_parts=None):
@@ -643,6 +659,7 @@ async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path)
     await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), "u", 0.0, 1e12))
     assert calls[-1]["extra"] is None
     assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+    assert not any(message.startswith("LPR callback ") for message in caplog.messages)
 
     # Plain "video" ramType with vehicleMeta still carries the lpr part
     worker, _fake, _v = _lpr_worker(tmp_path / "c", [_plate("XYZ789", 0.9, 12345)])

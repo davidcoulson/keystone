@@ -82,6 +82,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
+          labels: &oci-labels |
+            org.opencontainers.image.url=https://keystone.armstr.ng
+            org.opencontainers.image.documentation=https://keystone.armstr.ng
+            org.opencontainers.image.authors=Colin Armstrong <colin@armstr.ng>
+            org.opencontainers.image.vendor=Colin Armstrong (https://armstr.ng)
 
       - id: build
         uses: docker/build-push-action@v6
@@ -182,6 +187,7 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: suffix=-intel,onlatest=true
           tags: *tags
+          labels: *oci-labels
 
       - uses: docker/build-push-action@v6
         with:
@@ -222,6 +228,7 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: suffix=-cuda,onlatest=true
           tags: *tags
+          labels: *oci-labels
 
       - uses: docker/build-push-action@v6
         with:

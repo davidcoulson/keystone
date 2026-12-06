@@ -1,6 +1,7 @@
 import { KeystoneMark } from "@/components/site-header"
 
 const ENDPOINTS = ["api/status", "api/events", "api/activity", "healthz"]
+const PROJECT_URL = "https://keystone.armstr.ng"
 
 export function SiteFooter({
   appName,
@@ -15,13 +16,22 @@ export function SiteFooter({
   demoLink?: string | null
 }) {
   const demo = demoLink !== undefined
+  const projectHref = demoLink || PROJECT_URL
+  const external = !demoLink
   return (
     <footer className="border-t">
       <div className="mx-auto flex max-w-[1200px] flex-col gap-3 px-4 py-6 text-[13px] text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
         <div className="flex items-center gap-2">
           <KeystoneMark className="size-4 opacity-70" />
           <span>
-            {appName}
+            <a
+              href={projectHref}
+              target={external ? "_blank" : undefined}
+              rel={external ? "noopener noreferrer" : undefined}
+              className="underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              {appName}
+            </a>
             {version ? ` ${version}` : ""} · open-source local AI for UniFi Protect
           </span>
         </div>

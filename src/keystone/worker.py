@@ -4560,6 +4560,13 @@ class WorkerService:
                 extra_parts["lpr"] = lpr_payload
                 snapshot_images.extend(lpr_images)
 
+        if "lpr" in extra_parts and LOG.isEnabledFor(logging.DEBUG):
+            # Logged before delivery so a callback Protect rejects still shows its payload.
+            LOG.debug(
+                "LPR callback event=%s cam=%s payload=%s",
+                event_id, camera_id,
+                json.dumps(extra_parts["lpr"], separators=(",", ":"), ensure_ascii=False),
+            )
         if extra_parts:
             callback = self._post_ram_callback(
                 job.res_url, ram_payload, images=snapshot_images, extra_json_parts=extra_parts

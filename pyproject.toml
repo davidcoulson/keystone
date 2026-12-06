@@ -10,7 +10,7 @@ description = "Open-source local AI Key and AI Port for UniFi Protect: motion-aw
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-authors = [{ name = "seeARMS" }]
+authors = [{ name = "Colin Armstrong", email = "colin@armstr.ng" }]
 requires-python = ">=3.12"
 keywords = ["unifi-protect", "ai-key", "ai-port", "ollama", "clip", "yolox", "onvif", "local-ai"]
 classifiers = [
@@ -54,9 +54,10 @@ openvino = [
 keystone = "keystone.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/seeARMS/keystone"
+Homepage = "https://keystone.armstr.ng"
 Repository = "https://github.com/seeARMS/keystone"
 Issues = "https://github.com/seeARMS/keystone/issues"
+Author = "https://armstr.ng"
 
 [tool.setuptools.dynamic]
 version = { attr = "keystone.brand.APP_VERSION" }

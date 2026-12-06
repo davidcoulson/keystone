@@ -278,10 +278,24 @@ class SemanticTagIndex:
         hasher = hashlib.sha256()
         hasher.update(_CACHE_VERSION.encode("ascii"))
         hasher.update(b"\0")
-        hasher.update(str(getattr(self.embedder, "model_name", "clip")).encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(str(getattr(self.embedder, "quantization", "fp32")).encode("utf-8"))
-        hasher.update(b"\0")
+        for attr, default in (
+            ("model_name", "clip"),
+            ("quantization", "fp32"),
+            ("clip_model", ""),
+            ("hf_repo", ""),
+        ):
+            hasher.update(str(getattr(self.embedder, attr, default)).encode("utf-8"))
+            hasher.update(b"\0")
+        for path_attr in ("_text_path", "_tokenizer_path"):
+            model_path = getattr(self.embedder, path_attr, None)
+            if isinstance(model_path, Path):
+                try:
+                    st = model_path.stat()
+                except OSError:
+                    pass
+                else:
+                    hasher.update(f"{path_attr}:{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+                    hasher.update(b"\0")
         for tag in sorted_tags:
             hasher.update(tag.encode("utf-8"))
             hasher.update(b"\n")
@@ -388,6 +402,7 @@ class SemanticTagIndex:
                 )
                 vecs = await self.embedder.embed_texts_batch(sorted_tags, batch_size=128)  # type: ignore[attr-defined]
                 raw_mat = np.asarray(vecs, dtype=np.float32)
+                cache_path = self._cache_path(sorted_tags)
                 if cache_path is not None:
                     await asyncio.to_thread(self._save_cache_sync, cache_path, sorted_tags, raw_mat)
                 self.cache_hit = False

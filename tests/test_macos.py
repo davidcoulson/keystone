@@ -212,8 +212,11 @@ def test_provision_hba_preserves_owner_tcp_and_rejects_auto_conf_override(tmp_pa
         for k, v in macos_postgres._REQUIRED_SETTINGS.items()
     )
 
+    executed: list[str] = []
+
     def fake_sql(_self, statement: str, *, database: str = "postgres", directory: str = "/tmp") -> str:
         s = statement.strip()
+        executed.append(s)
         if s == "SHOW data_directory;":
             return str(data)
         if s == "SHOW server_encoding;":
@@ -230,6 +233,7 @@ def test_provision_hba_preserves_owner_tcp_and_rejects_auto_conf_override(tmp_pa
 
     monkeypatch.setattr(macos_postgres.Cluster, "sql", fake_sql)
     macos_postgres._provision(cluster, "/tmp", "192.0.2.10", "operator", ["192.0.2.1/32"])
+    assert not any("ALTER ROLE keystone CREATEROLE" in stmt for stmt in executed)
     hba = (data / "pg_hba.conf").read_text()
     assert 'host all "operator" all reject' not in hba
     assert "hostssl unifi-protect unifi-protect 192.0.2.10/32 scram-sha-256" in hba
@@ -476,8 +480,30 @@ def test_doctor_postgres_probes_permissions_without_persisting_changes(monkeypat
     monkeypatch.setattr(doctor, "_postgres_tls", lambda host, port: (host, port) == ("127.0.0.1", 5432))
     monkeypatch.setattr(doctor, "_probe_process", process)
     assert doctor._postgres_checks(cfg, "/example/psql") == (True, True, True)
-    assert process.call_args_list[0].kwargs["stdin"].endswith("ROLLBACK;\n")
+    first_sql = process.call_args_list[0].kwargs["stdin"]
+    assert 'SET ROLE "unifi-protect";' in first_sql
+    assert first_sql.endswith("ROLLBACK;\n")
     assert process.call_args_list[1].args[0][-2:] == ["-d", "unifi-protect"]
+
+
+def test_doctor_postgres_falls_back_to_legacy_alter_role_probe(monkeypatch):
+    process = MagicMock(side_effect=[None, "", "3"])
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_probe_process", process)
+
+    assert doctor._postgres_permissions("postgresql:///postgres", "/example/psql") == (True, True)
+    assert 'SET ROLE "unifi-protect";' in process.call_args_list[0].kwargs["stdin"]
+    assert process.call_args_list[1].kwargs["stdin"] == (
+        'BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+    )
+
+
+def test_doctor_postgres_reports_false_when_both_role_probes_fail(monkeypatch):
+    process = MagicMock(side_effect=[None, None, "3"])
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_probe_process", process)
+
+    assert doctor._postgres_permissions("postgresql:///postgres", "/example/psql") == (False, True)
 
 
 @pytest.mark.parametrize(("status", "expected"), [

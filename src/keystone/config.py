@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -191,9 +192,10 @@ class CameraContextConfig:
 class EmbeddingsConfig:
     enabled: bool = True
     backend: str = "clip"  # "clip" (CLIP ViT-L/14 ONNX, 768-dim) or "ollama" (nomic-embed-text)
-    model_dir: str = ""  # Defaults to <state_dir>/models/clip-vit-l-14
+    model: str = "openai-vit-l-14"
+    model_dir: str = ""  # Defaults to the profile's directory under <state_dir>/models
     auto_download: bool = True
-    hf_repo: str = "Xenova/clip-vit-large-patch14"
+    hf_repo: str = ""  # Defaults to the selected model profile's repository
     # CLIP ONNX weights: fp32 (default) | int8 (recommended for 2-4 GiB hosts) | fp16 | uint8 | q4 | q4f16
     quantization: str = "fp32"
     coreai_vision_model: str = ""  # Optional ViT-L/14 .aimodel package on Apple Silicon
@@ -482,8 +484,6 @@ class Config:
             self.aiport.audio_alarms_model_dir = str(self.state_dir / "models" / "yamnet")
         if not self.aiport.package_model_dir:
             self.aiport.package_model_dir = str(self.state_dir / "models" / "dfine-package")
-        if not self.embeddings.model_dir:
-            self.embeddings.model_dir = str(self.state_dir / "models" / "clip-vit-l-14")
         if not self.faces.gallery_dir:
             self.faces.gallery_dir = str(self.state_dir / "faces")
         if not self.faces.model_dir:
@@ -582,9 +582,25 @@ class Config:
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
-        from .embedder import normalize_quantization
+        from .embedder import (
+            CLIP_MODEL_SOURCES,
+            LAION_CLIP_MODEL,
+            normalize_clip_model,
+            normalize_quantization,
+        )
 
-        self.embeddings.quantization = normalize_quantization(self.embeddings.quantization)
+        emb = self.embeddings
+        emb.backend = str(emb.backend or "clip").strip().lower()
+        emb.model = normalize_clip_model(emb.model, backend=emb.backend)
+        emb.quantization = normalize_quantization(emb.quantization, model=emb.model)
+        default_repo = CLIP_MODEL_SOURCES[emb.model][0]
+        emb.hf_repo = str(emb.hf_repo or "").strip() or default_repo
+        if not emb.model_dir:
+            dirname = "clip-vit-l-14-laion2b" if emb.model == LAION_CLIP_MODEL else "clip-vit-l-14"
+            if emb.hf_repo != default_repo:
+                repo_hash = hashlib.sha256(emb.hf_repo.encode("utf-8")).hexdigest()[:12]
+                dirname = f"{dirname}-{repo_hash}"
+            emb.model_dir = str(self.state_dir / "models" / dirname)
         coreai_model = str(self.embeddings.coreai_vision_model or "").strip()
         self.embeddings.coreai_vision_model = (
             str(Path(coreai_model).expanduser().resolve()) if coreai_model else ""
@@ -1091,6 +1107,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
         ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
+        ("EMBEDDINGS_MODEL", cfg.embeddings, "model", str),
         ("EMBEDDINGS_MODEL_DIR", cfg.embeddings, "model_dir", str),
         ("EMBEDDINGS_AUTO_DOWNLOAD", cfg.embeddings, "auto_download", _as_bool),
         ("EMBEDDINGS_THREADS", cfg.embeddings, "threads", int),

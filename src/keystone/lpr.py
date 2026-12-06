@@ -977,6 +977,7 @@ def build_lpr_inference_payload(
     Protect attaches ``matchedName`` to the vehicle smartDetectObject and ``VehicleRecognizer``
     joins the ``vehicle_LPR-<PLATE>`` group) and the 920_000+ plate snapshot tracker
     (``objectType: "licensePlate"``, which creates the licensePlate smartDetectObject).
+    Protect copies the plate entry's integer ``confidence`` to the plate tile.
     """
     wall_now = int(now_ms if now_ms is not None else time.time() * 1000)
     event_tracks: list[dict[str, Any]] = []
@@ -987,6 +988,7 @@ def build_lpr_inference_payload(
         tid = tracker_id_base + idx + 1
         ts = int(plate.timestamp_ms) if plate.timestamp_ms is not None else wall_now
         candidates = plate.candidates or [(plate.text, plate.confidence)]
+        confidence_pct = max(0, min(100, int(round(plate.confidence * 100))))
         event_tracks.append(
             {
                 "timestamp": ts,
@@ -994,7 +996,7 @@ def build_lpr_inference_payload(
                     {
                         "attributes": {},
                         "boxColor": "#ffffff",
-                        "confidenceLevel": max(0, min(100, int(round(plate.confidence * 100)))),
+                        "confidenceLevel": confidence_pct,
                         "coord": [int(v) for v in plate.box_1000],
                         "coord3d": [0, 0, 0],
                         "lines": [],
@@ -1018,7 +1020,9 @@ def build_lpr_inference_payload(
                     candidates,
                     extra=(vehicle_attrs or {}).get(int(plate.vehicle_tracker_id)),
                 )
-        lpr_attrs[str(tid)] = plate_recognition_attrs("licensePlate", plate.text, candidates)
+        lpr_attrs[str(tid)] = plate_recognition_attrs(
+            "licensePlate", plate.text, candidates, extra={"confidence": confidence_pct}
+        )
         snapshots.append(
             {
                 "clockBestMonotonic": ts,

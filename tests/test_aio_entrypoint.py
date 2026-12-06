@@ -181,9 +181,32 @@ fi
 test "$PGPASSWORD" = "$TEST_PG_PASSWORD" || exit 1
 test -z "${KEYSTONE_POSTGRES_PASSWORD+x}" || exit 1
 test "$HOME" = "$KEYSTONE_STATE_DIR" || exit 1
+if [ -n "${TEST_PG_FAIL:-}" ]; then
+    # A server with a collation version mismatch warns on every connection.
+    printf '%s\n' 'WARNING:  database "postgres" has a collation version mismatch' \
+        'DETAIL:  The database was created using collation version 2.36, but the operating system provides version 2.41.' \
+        'HINT:  Rebuild all objects in this database that use the default collation and run ALTER DATABASE postgres REFRESH COLLATION VERSION, or build PostgreSQL with the right library version.' >&2
+fi
 case "$(cat)" in
-    *ROLLBACK*) test "${TEST_PG_FAIL:-}" != role ;;
-    *pg_extension*) if [ "${TEST_PG_FAIL:-}" != extensions ]; then echo 3; fi ;;
+    *'SET ROLE "'*)
+        if [ "${TEST_PG_FAIL:-}" = role ]; then
+            printf 'psql: error: permission denied to set role "unifi-protect"\nDETAIL:\tcredential=%s %0320d\n' \
+                "$PGPASSWORD" 0 >&2
+            exit 3
+        fi ;;
+    *ROLLBACK*)
+        if [ "${TEST_PG_FAIL:-}" = role ]; then
+            echo 'ERROR: permission denied to alter role. Only roles with CREATEROLE may alter this role.' >&2
+            exit 3
+        fi ;;
+    *pg_extension*)
+        case "${TEST_PG_FAIL:-}" in
+            extensions)
+                printf 'FATAL: permission denied for database "unifi-protect"\nDETAIL:\tUser lacks CONNECT.\n' >&2
+                exit 3 ;;
+            extension-count) echo 2 ;;
+            *) echo 3 ;;
+        esac ;;
     *) exit 1 ;;
 esac
 """,
@@ -375,14 +398,21 @@ def test_aio_external_postgres_rejects_unsafe_endpoint(aio_run, host, port, sett
 
 
 @pytest.mark.parametrize(
-    ("tls", "failure", "message"),
+    ("tls", "failure", "message", "reason"),
     [
-        ("unavailable", "", "needs TLS 1.2 or newer"),
-        ("ready", "role", "could not rotate"),
-        ("ready", "extensions", "vector, pg_trgm and intarray"),
+        ("unavailable", "", "needs TLS 1.2 or newer", None),
+        (
+            "ready", "role", "could not rotate",
+            'permission denied to set role "unifi-protect" DETAIL: credential=<redacted>',
+        ),
+        (
+            "ready", "extensions", "vector, pg_trgm and intarray",
+            'FATAL: permission denied for database "unifi-protect" DETAIL: User lacks CONNECT.',
+        ),
+        ("ready", "extension-count", "vector, pg_trgm and intarray", None),
     ],
 )
-def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, failure, message):
+def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, failure, message, reason):
     run, config_path = aio_run
     result = run(
         KEYSTONE_POSTGRES_HOST="192.0.2.20",
@@ -391,8 +421,15 @@ def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, fail
         TEST_PG_FAIL=failure,
     )
     assert result.returncode != 0
-    assert "ERROR:" in result.stderr
-    assert message in result.stderr
+    startup_error, = (line for line in result.stderr.splitlines() if line.startswith("ERROR:"))
+    assert message in startup_error
+    _, _, diagnostic = startup_error.partition(" PostgreSQL said: ")
+    if reason is None:
+        assert not diagnostic
+    else:
+        assert diagnostic.startswith(reason)
+        assert len(diagnostic) <= 300
+    assert "permission denied to alter role" not in result.stderr
     assert TEST_PG_PASSWORD not in result.stdout + result.stderr
     assert not config_path.exists()
     assert not config_path.with_name("forwarder.log").exists()
@@ -423,7 +460,9 @@ def test_external_postgres_check_waits_for_a_server_that_is_starting(monkeypatch
     calls = []
     monkeypatch.setattr(doctor, "_postgres_accepting", lambda *_: calls.append("ready") or next(accepting))
     monkeypatch.setattr(doctor, "_postgres_tls", lambda *_: True)
-    monkeypatch.setattr(doctor, "_postgres_permissions", lambda *_: calls.append("permissions") or (True, True))
+    monkeypatch.setattr(
+        doctor, "_postgres_permissions", lambda *_a, **_kw: calls.append("permissions") or (True, True)
+    )
     monkeypatch.setattr(doctor.time, "sleep", lambda _: None)
     doctor.check_external_postgres("postgresql://keystone@192.0.2.20:5432/postgres?sslmode=require")
     assert calls == ["ready", "ready", "ready", "permissions"]
@@ -470,7 +509,11 @@ def test_postgres_setup_sql_is_shared_and_safe_to_rerun():
     sql = POSTGRES_SETUP.read_text()
     statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
     assert "PASSWORD" not in statements.upper()
-    assert 'GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;' in statements
+    assert 'RAISE EXCEPTION \'Role "unifi-protect" has incompatible privileges\';' in statements
+    assert "ALTER ROLE keystone NOCREATEROLE;" in statements
+    assert "CREATEROLE" not in statements.upper().replace("NOCREATEROLE", "").replace("ROLCREATEROLE", "")
+    assert 'REVOKE "unifi-protect" FROM keystone GRANTED BY %I CASCADE' in statements
+    assert 'GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;' in statements
     assert statements.count("WHERE NOT EXISTS") == 3  # Two roles and the database
     assert statements.count("CREATE EXTENSION IF NOT EXISTS") == 3
     assert "COPY docker/init-protect-db.sql " in (ROOT / "docker/Dockerfile.aio").read_text()

@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
@@ -456,6 +457,19 @@ def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _openai_chat_urls(base_url: str) -> tuple[str, str | None]:
+    """Resolve the chat URL and, for a custom prefix, the legacy /v1 fallback."""
+    base = urlsplit(base_url)._replace(fragment="")
+    path = base.path.rstrip("/")
+    chat_path = "/chat/completions"
+    if path.endswith(chat_path):
+        return base._replace(path=path).geturl(), None
+    url = base._replace(path=f"{path or '/v1'}{chat_path}").geturl()
+    if not path or path.endswith("/v1"):
+        return url, None
+    return url, base._replace(path=f"{path}/v1{chat_path}").geturl()
+
+
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
@@ -473,6 +487,7 @@ class VisionClient:
         # Request changes each model's OpenAI-compatible server asked for, per response_format
         # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
         self._openai_fixes: dict[tuple[str, str], set[str]] = {}
+        self._openai_last_url: str | None = None
         # A retry that reached the backend confirms it accepts the larger budget.
         self._reasoning_model: str | None = None
 
@@ -678,8 +693,7 @@ class VisionClient:
         schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
-        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+        url, fallback_url = _openai_chat_urls(self.config.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
@@ -718,7 +732,9 @@ class VisionClient:
             payload["max_tokens"] = budget
             for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
-            return _openai_answer(await self._post_openai(url, payload, headers, fix_key))
+            return _openai_answer(
+                await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
+            )
 
         return await self._complete(send, max_tokens or self.config.max_tokens)
 
@@ -775,17 +791,35 @@ class VisionClient:
             return await resp.json()
 
     async def _post_openai(
-        self, url: str, payload: dict[str, Any], headers: dict[str, str], fix_key: tuple[str, str]
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        fix_key: tuple[str, str],
+        *,
+        fallback_url: str | None,
     ) -> dict[str, Any]:
         session = await self._get_session()
+        if fallback_url is not None and fallback_url == self._openai_last_url:
+            url, fallback_url = fallback_url, url
+        first_404: str | None = None
         fixes: list[str] = []
         while True:
             async with session.post(url, json=payload, headers=headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
+                    data = await resp.json()
+                    self._openai_last_url = url
                     self._openai_fixes.setdefault(fix_key, set()).update(fixes)
-                    return await resp.json()
+                    return data
                 body = await resp.text()
+                if resp.status == 404:
+                    if fallback_url is not None:
+                        first_404 = body
+                        url, fallback_url = fallback_url, None
+                        continue
+                    if first_404 is not None:
+                        body = first_404
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
                 if fix is None:
                     raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}")

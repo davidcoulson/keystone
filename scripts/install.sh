@@ -22,8 +22,8 @@
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
-#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
-#                             Unset: preserve OpenVINO on upgrades, offer Intel on interactive installs,
+#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | cuda | auto (detect Intel GPU)
+#                             Unset: preserve CUDA or OpenVINO on upgrades, offer Intel on interactive installs,
 #                             or use CPU packages for new non-interactive installs.
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
@@ -88,17 +88,28 @@ keystone_intel_render_node() {
 }
 
 keystone_resolve_accel() {
-  local interactive=$1 has_openvino=$2 requested=${KEYSTONE_ACCEL:-}
+  local interactive=$1 has_openvino=$2 has_cuda=$3 requested=${KEYSTONE_ACCEL:-}
   accel_mode=cpu
   accel_render_node=""
   case "$requested" in
     cpu) return 0 ;;
-    "" | auto | intel | openvino) ;;
-    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, or auto)." ;;
+    cuda | intel | openvino) ;;
+    "" | auto)
+      if [ "$has_openvino" = true ]; then
+        requested=intel
+      elif [ "$has_cuda" = true ]; then
+        requested=cuda
+      elif [ -z "$requested" ] && [ "$interactive" = 0 ]; then
+        return 0
+      fi
+      ;;
+    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, cuda, or auto)." ;;
   esac
-  if [ "$has_openvino" = true ]; then
-    requested=intel
-  elif [ -z "$requested" ] && [ "$interactive" = 0 ]; then
+  if [ "$requested" = cuda ]; then
+    case "$(uname -sm)" in
+      "Linux x86_64" | "Linux aarch64") accel_mode=cuda ;;
+      *) die "CUDA installation requires Linux x86-64 or ARM64." ;;
+    esac
     return 0
   fi
 
@@ -309,7 +320,7 @@ keystone_collect_setup() {
       web_bind_host="0.0.0.0"
     fi
   fi
-  keystone_resolve_accel "$interactive" "${2:-false}"
+  keystone_resolve_accel "$interactive" "${2:-false}" "${3:-false}"
 }
 
 write_config() {
@@ -398,7 +409,9 @@ if re.search(r"(?m)^web:\n", contents):
 elif bind_host != "127.0.0.1":
     separator = "" if contents.endswith("\n") else "\n"
     contents = f"{contents}{separator}\nweb:\n  bind_host: {bind_yaml}\n"
-if os.environ["_KS_ACCEL"] == "intel":
+if os.environ["_KS_ACCEL"] == "cuda":
+    contents = set_field(contents, "acceleration", "provider", "cuda")
+elif os.environ["_KS_ACCEL"] == "intel":
     contents = set_field(contents, "acceleration", "ffmpeg_hwaccel", "auto")
     if node := os.environ["_KS_RENDER_NODE"]:
         contents = set_field(contents, "acceleration", "ffmpeg_device", quote(node))
@@ -410,9 +423,66 @@ PY
   printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
 }
 
-install_keystone_packages() {
+install_keystone_cuda() (
+  local pip="$VENV/bin/pip" cuda_requirements="$SRC_DIR/docker/cuda-requirements.txt"
+  local requirements requirement gpu_version wheel_dir=""
+  local app_args=() cuda_args=() conflicts=(onnxruntime onnxruntime-gpu)
+  # Keystone's standard dependency is the CPU wheel. Read the remaining requirements
+  # from the selected ref so pip never overlays CPU files onto the installed GPU wheel.
+  requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
+import re
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as file:
+    project = tomllib.load(file)["project"]
+for requirement in project["dependencies"] + project["optional-dependencies"]["mqtt"]:
+    if not re.match(r"onnxruntime(?=$|[\s\[<>=!~;@])", requirement, re.IGNORECASE):
+        print(requirement)
+PY
+  )
+  while IFS= read -r requirement; do app_args+=("$requirement"); done <<<"$requirements"
+
+  if [ "${KEYSTONE_ACCEL:-}" = cuda ]; then
+    [ -f "$cuda_requirements" ] || die "The selected Keystone ref has no docker/cuda-requirements.txt. Select a ref with CUDA support."
+    cuda_args=(-r "$cuda_requirements")
+    conflicts+=(onnxruntime-openvino openvino openvino-telemetry)
+  elif "$pip" show onnxruntime >/dev/null 2>&1; then
+    # Repair a CPU overlay without changing the CUDA version or driver requirements.
+    gpu_version=$("$VENV/bin/python" -I -c 'from importlib.metadata import version; print(version("onnxruntime-gpu"))')
+    cuda_args=(--no-deps "onnxruntime-gpu==$gpu_version")
+  fi
+  if [ "${#cuda_args[@]}" -gt 0 ]; then
+    wheel_dir=$(mktemp -d)
+    trap 'rm -rf "$wheel_dir"' EXIT
+    "$pip" download --quiet --disable-pip-version-check --only-binary=:all: --dest "$wheel_dir" "${cuda_args[@]}" ||
+      die "Could not download CUDA packages for $("$VENV/bin/python" --version 2>&1); keeping the installed runtime."
+  fi
+  "$pip" install --quiet --disable-pip-version-check "${app_args[@]}"
+  "$pip" install --quiet --disable-pip-version-check --upgrade --no-deps "$SRC_DIR"
+  if [ -n "$wheel_dir" ]; then
+    # The wheels own the same module. Clear conflicting records before reinstalling.
+    "$pip" uninstall -y "${conflicts[@]}"
+    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" "${cuda_args[@]}"
+  fi
+)
+
+install_keystone_packages() (
   local pip="$VENV/bin/pip" requirements requirement wheel_dir=""
-  local openvino_args=()
+  local openvino_args=() app_args=(--upgrade "${SRC_DIR}[mqtt]") app_wheels
+  if [ "$accel_mode" = cuda ]; then
+    install_keystone_cuda
+    return
+  fi
+  trap '[ -z "$wheel_dir" ] || rm -rf "$wheel_dir"' EXIT
+  if [ "$has_cuda" = true ]; then
+    wheel_dir=$(mktemp -d)
+    "$pip" wheel --quiet --disable-pip-version-check --wheel-dir "$wheel_dir" "${SRC_DIR}[mqtt]" ||
+      die "Could not prepare Keystone and its CPU runtime; keeping the installed runtime."
+    app_wheels=("$wheel_dir"/keystone-*.whl)
+    [ -f "${app_wheels[0]}" ] || die "Could not find the staged Keystone wheel; keeping the installed runtime."
+    app_args=(--upgrade --no-index --find-links "$wheel_dir" "${app_wheels[0]}[mqtt]")
+  fi
   if [ "$accel_mode" = intel ]; then
     requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
 import sys
@@ -431,21 +501,23 @@ PY
     # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
     "$pip" uninstall -y openvino openvino-telemetry
   fi
-  "$pip" install --quiet --disable-pip-version-check --upgrade "${SRC_DIR}[mqtt]"
+  if [ "$has_cuda" = true ]; then
+    # Reinstall both the app and CPU wheel from the staged wheels, even if the
+    # installed version already matches or the CPU wheel's metadata is present.
+    "$pip" uninstall -y keystone onnxruntime onnxruntime-gpu
+  fi
+  "$pip" install --quiet --disable-pip-version-check "${app_args[@]}"
   if [ "$accel_mode" = intel ]; then
     # Download OpenVINO wheels first so a missing wheel (e.g. unsupported Python version)
     # never leaves the environment without the working CPU onnxruntime wheel.
-    wheel_dir=$(mktemp -d)
-    if ! "$pip" download --quiet --disable-pip-version-check --dest "$wheel_dir" "${openvino_args[@]}"; then
-      rm -rf "$wheel_dir"
+    wheel_dir=${wheel_dir:-$(mktemp -d)}
+    "$pip" download --quiet --disable-pip-version-check --dest "$wheel_dir" "${openvino_args[@]}" ||
       die "Could not download OpenVINO packages for $("$VENV/bin/python" --version 2>&1); keeping the installed CPU runtime. Re-run with KEYSTONE_ACCEL=cpu to install without OpenVINO."
-    fi
     # Removing the CPU wheel deletes shared files even when OpenVINO is already installed.
     "$pip" uninstall -y onnxruntime
     "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" --force-reinstall "${openvino_args[@]}"
-    rm -rf "$wheel_dir"
   fi
-}
+)
 
 install_intel_drivers() {
   [ "$(uname -sm)" = "Linux x86_64" ] || return 0
@@ -482,11 +554,26 @@ disable_openvino_telemetry() {
 }
 
 write_unit() {
-  local group supplementary_groups="" postgres_dependency=""
+  local group supplementary_groups="" postgres_dependency="" cuda_library_path cuda_environment=""
   if [ "$device_enabled" = 1 ]; then
     postgres_dependency=" postgresql.service"
   fi
-  if [ "$accel_mode" = intel ]; then
+  if [ "$accel_mode" = cuda ]; then
+    # Like the CUDA image, make NVIDIA wheel libraries discoverable by the dynamic
+    # loader. Keep the search path local to the Keystone service.
+    cuda_library_path=$("$VENV/bin/python" -I -c '
+from pathlib import Path
+from sysconfig import get_path
+
+nvidia = Path(get_path("purelib")) / "nvidia"
+print(":".join(str(path) for path in sorted(nvidia.rglob("lib")) if path.is_dir()))
+')
+    if [ -n "$cuda_library_path" ]; then
+      cuda_environment="Environment=\"LD_LIBRARY_PATH=$cuda_library_path\""
+    elif [ "${KEYSTONE_ACCEL:-}" = cuda ]; then
+      die "Could not find the NVIDIA libraries in the Keystone venv."
+    fi
+  elif [ "$accel_mode" = intel ]; then
     for group in render video; do
       if getent group "$group" >/dev/null; then
         usermod -aG "$group" keystone
@@ -507,6 +594,7 @@ Wants=network-online.target$postgres_dependency
 User=keystone
 Group=keystone
 ${supplementary_groups:+SupplementaryGroups=$supplementary_groups}
+$cuda_environment
 Environment=KEYSTONE_CONFIG=$CONFIG
 Environment=KEYSTONE_STATE_DIR=/var/lib/keystone
 Environment=KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true
@@ -555,9 +643,9 @@ CONFIG=/etc/keystone/config.yaml
 UNIT=/etc/systemd/system/keystone.service
 # Keystone runs as the `keystone` user and connects over the local socket as the
 # `keystone` role to set the password Protect rotates for its search database
-# (device.sync_postgres_password). PostgreSQL only lets a role with CREATEROLE and
-# ADMIN on `unifi-protect` do that, so the role is not a superuser but can take over
-# `unifi-protect`.
+# (device.sync_postgres_password). Instead of CREATEROLE and ADMIN on `unifi-protect`,
+# the role is a member with SET only: the sync enters `unifi-protect` to change its own
+# password, so the service cannot create roles or grant `unifi-protect` to others.
 ADMIN_URL="postgresql:///postgres?host=/var/run/postgresql"
 
 if [ -n "${KEYSTONE_SETUP_ENV:-}" ] && [ -f "$KEYSTONE_SETUP_ENV" ]; then
@@ -602,13 +690,17 @@ else
 fi
 [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
 has_openvino=false
+has_cuda=false
 if "$VENV/bin/pip" show onnxruntime-openvino >/dev/null 2>&1; then
   has_openvino=true
 fi
+if "$VENV/bin/pip" show onnxruntime-gpu >/dev/null 2>&1; then
+  has_cuda=true
+fi
 if [ ! -f "$CONFIG" ]; then
-  keystone_collect_setup "$VENV/bin/python" "$has_openvino"
+  keystone_collect_setup "$VENV/bin/python" "$has_openvino" "$has_cuda"
 else
-  keystone_resolve_accel 0 "$has_openvino"
+  keystone_resolve_accel 0 "$has_openvino" "$has_cuda"
 fi
 if [ "$accel_mode" = intel ]; then
   say "Installing Intel GPU runtime packages"
@@ -666,13 +758,19 @@ EOF
 
   pg_connection_error="PostgreSQL cluster $pg_major/$pg_cluster isn't accepting connections. See: systemctl status $pg_unit"
   protect_db=$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'") || die "$pg_connection_error"
+  init_sql=$SRC_DIR/docker/init-protect-db.sql
   if [ "$protect_db" != 1 ]; then
     server_encoding=$(pg -c 'SHOW server_encoding') || die "$pg_connection_error"
     [ "$server_encoding" = UTF8 ] ||
       die "PostgreSQL cluster $pg_major/$pg_cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major $pg_cluster && pg_createcluster --locale C.UTF-8 --start $pg_major $pg_cluster"
-    pg -f "$SRC_DIR/docker/init-protect-db.sql"
+    pg -f "$init_sql"
+  elif grep -q 'keystone_roles_only' "$init_sql"; then
+    pg -v keystone_roles_only=1 -f "$init_sql"
   fi
-  pg <<'EOF'
+  if ! grep -q 'keystone_roles_only' "$init_sql"; then
+    # Older pinned releases (<= v0.1.7) leave keystone role creation to the installer
+    # and rotate passwords with direct ALTER ROLE.
+    pg <<'EOF'
 SET client_min_messages = warning;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
@@ -681,6 +779,7 @@ DO $$ BEGIN
 END $$;
 GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 EOF
+  fi
 else
   say "Skipping PostgreSQL setup because the AI Key is off (device.enabled: false). If you turn it on later, run this script again."
   if systemctl is-enabled --quiet postgresql 2>/dev/null; then

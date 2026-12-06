@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shlex
 import socket
 import ssl
@@ -71,13 +72,17 @@ def _postgres_accepting(host: str, port: int) -> bool:
     return _probe_process(["pg_isready", "-q", "-h", host, "-p", str(port), "-t", "2"]) is not None
 
 
-def _probe_process(argv: list[str], *, stdin: str | None = None, env=None) -> str | None:
+def _probe_process(
+    argv: list[str], *, stdin: str | None = None, env=None, stderr: list[str] | None = None
+) -> str | None:
     try:
         result = subprocess.run(
             argv, input=stdin, env=env, capture_output=True, text=True, timeout=8
         )
         if result.returncode == 0:
             return result.stdout.strip()
+        if stderr is not None:
+            stderr.append(result.stderr)
     except (OSError, subprocess.SubprocessError):
         pass
     return None
@@ -147,11 +152,48 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     return tls, role, extensions
 
 
-def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
+# psql prints connection warnings, such as a collation version mismatch, before the error.
+_PSQL_ERROR_LINE = re.compile(r"\b(?:ERROR|FATAL|PANIC):|^psql: error:|^\\connect:")
+
+
+def _postgres_error_detail(stderr: list[str], env: Mapping[str, str] | None) -> str:
+    if not stderr:
+        return ""
+    lines = stderr[0].splitlines()
+    start = next((i for i, line in enumerate(lines) if _PSQL_ERROR_LINE.search(line)), 0)
+    reason = "\n".join(lines[start:]).removeprefix("psql: error: ")
+    password = (os.environ if env is None else env).get("PGPASSWORD")
+    if password:
+        reason = reason.replace(password, "<redacted>")
+    reason = " ".join(reason.split())
+    if len(reason) > 300:
+        reason = reason[:297] + "..."
+    return f" PostgreSQL said: {reason}" if reason else ""
+
+
+def _postgres_permissions(
+    dsn: str, psql: str, *, errors: dict[str, str] | None = None
+) -> tuple[bool, bool]:
     argv, env = ControlService._build_psql_command(dsn, psql)
+    # Probe the SET ROLE password-rotation path first, then the direct ALTER ROLE
+    # fallback that installs created before the SET-only migration still use.
+    rotation_stderr: list[str] = []
     role = _probe_process(
-        argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        argv,
+        env=env,
+        stderr=rotation_stderr,
+        stdin=(
+            'BEGIN; SET ROLE "unifi-protect"; '
+            "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'keystone-doctor-probe'; "
+            'RESET ROLE; ROLLBACK;\n'
+        ),
     ) is not None
+    if not role:
+        role = _probe_process(
+            argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        ) is not None
+    if not role and errors is not None:
+        errors["rotation"] = _postgres_error_detail(rotation_stderr, env)
 
     # The Homebrew peer role may connect only to postgres. Inspect the database
     # using the original cluster owner, without granting the rotation role more access.
@@ -162,7 +204,10 @@ def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
     else:
         pg_argv = argv
         pg_sql = '\\connect unifi-protect\n\\pset tuples_only on\n\\pset format unaligned\n' + pg_sql
-    extensions = _probe_process(pg_argv, stdin=pg_sql, env=env) == "3"
+    extensions_stderr: list[str] = []
+    extensions = _probe_process(pg_argv, stdin=pg_sql, env=env, stderr=extensions_stderr) == "3"
+    if not extensions and errors is not None:
+        errors["extensions"] = _postgres_error_detail(extensions_stderr, env)
     return role, extensions
 
 
@@ -199,18 +244,21 @@ def check_external_postgres(dsn: str) -> None:
     if not _postgres_tls(host, port):
         raise ValueError("External PostgreSQL needs TLS 1.2 or newer. Enable ssl = on and configure a certificate.")
 
-    role, extensions = _postgres_permissions(dsn, "psql")
+    errors: dict[str, str] = {}
+    role, extensions = _postgres_permissions(dsn, "psql", errors=errors)
     if not role:
         raise ValueError(
             'The external PostgreSQL login could not rotate the "unifi-protect" password. '
             "Check KEYSTONE_POSTGRES_USER, KEYSTONE_POSTGRES_PASSWORD and access to the postgres database, "
             "then apply docker/init-protect-db.sql as a superuser."
+            + errors.get("rotation", "")
         )
     if not extensions:
         raise ValueError(
             'The "unifi-protect" database must be accessible to KEYSTONE_POSTGRES_USER and have '
             "vector, pg_trgm and intarray. Check CONNECT privileges and pg_hba.conf, "
             "then apply docker/init-protect-db.sql."
+            + errors.get("extensions", "")
         )
 
 

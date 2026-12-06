@@ -396,6 +396,7 @@ class FlvStreamRelay:
         # VA-API render node used to re-encode a non-H.264 (e.g. H.265) source as H.264.
         self.transcode_vaapi_device = transcode_vaapi_device
         self.transcoding = False
+        self._transcode_verified = False  # True once a re-encoded stream has reached Protect
         self.device_id = device_id
         self.rtsp_url = rtsp_url
         self.destination = destination
@@ -794,9 +795,9 @@ class FlvStreamRelay:
             except asyncio.CancelledError:
                 raise
             except _ClockProbeStartupError:
-                delay = 0.0
-            except _TranscodeSwitch:
                 delay = 0.0  # Reconnect without the probe during its cooldown.
+            except _TranscodeSwitch:
+                delay = 0.0
             except _AudioHeaderError as exc:
                 if self._stopped:
                     break
@@ -833,6 +834,15 @@ class FlvStreamRelay:
                 if self._last_stderr:
                     detail = f"{detail} (ffmpeg: {self._last_stderr})"
                 self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
+                if self.transcoding and not self._transcode_verified:
+                    # The VA-API encode has never worked here; give up as for a plain H.265
+                    # rejection so analysis falls back to direct RTSP.
+                    self.avc_incompatible = True
+                    self.last_error = (
+                        "Re-encoding the camera stream to H.264 with VA-API failed, and AI Port "
+                        "live view and recording require H.264 (AVC). Set the camera's main stream "
+                        f"encoding to H.264 ({self.last_error})"
+                    )
                 if self.avc_incompatible:
                     LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
                     break
@@ -1191,6 +1201,7 @@ class FlvStreamRelay:
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     if not self._stream_established:
                         self._stream_established = True
+                        self._transcode_verified |= self.transcoding
                         if self._consecutive_failures > 0:
                             LOG.info(
                                 "FLV relay for %s (%s) recovered after %d failed attempt(s)",

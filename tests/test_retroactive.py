@@ -8,6 +8,7 @@ import socket
 import sys
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -775,6 +776,12 @@ def test_protect_attribute_flattening():
 class _FakeVisionSession:
     def __init__(self) -> None:
         self.batches: list[tuple[int, ...]] = []
+
+    def get_inputs(self):
+        return [SimpleNamespace(name="pixel_values", shape=["batch", 3, 224, 224])]
+
+    def get_outputs(self):
+        return [SimpleNamespace(name="image_embeds")]
 
     def run(self, outputs, inputs):
         batch = inputs["pixel_values"]
