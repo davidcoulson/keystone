@@ -391,8 +391,17 @@ class FlvStreamRelay:
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
         transcode_vaapi_device: str = "",
+        scale_source: Callable[[], FlvStreamRelay | None] | None = None,
+        scale: tuple[int, int] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        # Scaled mode: read another relay's video (no camera session) and re-encode it at
+        # `scale` with VA-API, so Protect's Medium/Low channels cost no extra camera stream.
+        self.scale_source = scale_source if scale and transcode_vaapi_device else None
+        self.scale = scale
+        if self.scale_source is not None:
+            include_audio = False
+            camera_clock = False
         # VA-API render node used to re-encode a non-H.264 (e.g. H.265) source as H.264.
         self.transcode_vaapi_device = transcode_vaapi_device
         self.transcoding = False
@@ -973,28 +982,29 @@ class FlvStreamRelay:
         return True
 
     async def _stream_once(self) -> None:
-        args = [
-            self.ffmpeg_path,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "+genpts+nobuffer",
-            "-rtsp_transport",
-            "tcp",
-            "-probesize",
-            "1000000",
-            "-analyzeduration",
-            "2000000",
-        ]
-        if self.transcoding:
+        scaling = self.scale_source is not None
+        args = [self.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+nobuffer"]
+        if not scaling:
+            args.extend(["-nostdin", "-rtsp_transport", "tcp", "-probesize", "1000000", "-analyzeduration", "2000000"])
+        if self.transcoding or scaling:
             args.extend([
                 "-hwaccel", "vaapi", "-hwaccel_device", self.transcode_vaapi_device,
                 "-hwaccel_output_format", "vaapi",
             ])
-        args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
-        if self.transcoding:
+        if scaling:
+            args.extend(["-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0", "-map", "0:v:0"])
+        else:
+            args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
+        if scaling:
+            assert self.scale is not None
+            width, height = self.scale
+            kbps = max(300, width * height * 2 // 1000)  # ~1.8 Mbps at 720p, ~460 kbps at 360p
+            args.extend([
+                "-vf", f"scale_vaapi=w={width}:h={height}",
+                "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
+                "-b:v", f"{kbps}k", "-maxrate", f"{kbps * 3 // 2}k", "-force_key_frames", "source",
+            ])
+        elif self.transcoding:
             # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.
             args.extend([
                 "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
@@ -1023,6 +1033,12 @@ class FlvStreamRelay:
             ]
         )
 
+        if scaling:
+            source = self.scale_source()
+            if source is None:
+                raise RuntimeError("source relay is not running")
+            await self._stream_flv(args, feed=source.subscribe_local())
+            return
         if not self._camera_clock_enabled or time.monotonic() < self._clock_retry_at:
             await self._stream_flv(args)
             return
@@ -1066,17 +1082,33 @@ class FlvStreamRelay:
                 self._clock_backoff = 1.0
                 self._clock_retry_at = 0.0
 
-    async def _stream_flv(self, args: list[str], *, probe_write: BinaryIO | None = None) -> None:
+    async def _stream_flv(
+        self,
+        args: list[str],
+        *,
+        probe_write: BinaryIO | None = None,
+        feed: LocalFlvSubscription | None = None,
+    ) -> None:
         # Dial all registered sinks concurrently while ffmpeg starts pulling RTSP
         for sink in list(self._sinks.values()):
             self._maybe_start_sink_connect(sink)
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdin=asyncio.subprocess.PIPE if feed is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
+            )
+        except BaseException:
+            if feed is not None:
+                feed.close()
+            raise
+        feeder = None
+        if feed is not None:
+            assert proc.stdin is not None
+            feeder = asyncio.create_task(feed.feed(proc.stdin))
         self._proc = proc
         if probe_write is not None:
             probe_write.close()
@@ -1264,6 +1296,11 @@ class FlvStreamRelay:
 
                 self.running = any_active and bool(self._sinks)
         finally:
+            if feed is not None:
+                feed.close()
+            if feeder is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(feeder, timeout=1.0)
             await terminate_process(proc)
             self._proc = None
             if self._stopped:

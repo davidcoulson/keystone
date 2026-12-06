@@ -324,6 +324,9 @@ _HARDWARE_FAILURE = re.compile(
 )
 _URI_CAMERA_SEGMENT_RE = re.compile(r"/camera/([^/]+)", re.IGNORECASE)
 _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
+# Pseudo source URL of a channel that Keystone downscales from the paired stream (single_stream).
+_SCALED_SOURCE = "keystone-scaled:"
+_SCALED_MAX_WIDTH = {"video2": 1280, "video3": 640}
 _LOCAL_FLV_INPUT = ("-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0")
 
 
@@ -1963,14 +1966,33 @@ class AiPortService:
         off = {v.strip().upper() for v in str(self.config.aiport.relay_audio_off or "").split(",")}
         return cam.audio and not ({"ALL", cam.device_id.upper()} & off)
 
+    def _single_stream(self, cam: PairedCameraState) -> bool:
+        ids = {v.strip().upper() for v in str(self.config.aiport.single_stream or "").split(",")}
+        return bool({"ALL", cam.device_id.upper()} & ids) and bool(self._relay_transcode_device())
+
     def _create_camera_relay(self, cam: PairedCameraState, rtsp_url: str = "") -> FlvStreamRelay:
-        """Relay for the paired streamUrl (shared with local consumers), or a Protect-only relay
-        for another discovered source URL."""
+        """Relay for the paired streamUrl (shared with local consumers), a Protect-only relay
+        for another discovered source URL, or a VA-API downscale of the paired relay."""
+        if rtsp_url.startswith(_SCALED_SOURCE):
+            width, height = (int(v) for v in rtsp_url.removeprefix(_SCALED_SOURCE).split("x"))
+            return FlvStreamRelay(
+                ffmpeg_path=self.config.ffmpeg_path,
+                device_id=cam.device_id,
+                rtsp_url=rtsp_url,
+                client_ssl_context=self._client_ssl,
+                expected_fingerprint=self.expected_fingerprint,
+                clock_offset_ms=lambda: self._clock_offset_ms,
+                transcode_vaapi_device=self._relay_transcode_device(),
+                scale_source=lambda: cam.relay,
+                scale=(width, height),
+            )
         paired = not rtsp_url or rtsp_url == cam.stream_url
 
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
-            return any(task is not None and not task.done() for task in (cam.analyzer_task, cam.audio_vad_task))
+            return any(
+                task is not None and not task.done() for task in (cam.analyzer_task, cam.audio_vad_task)
+            ) or any(url.startswith(_SCALED_SOURCE) for url in cam.source_relays)
 
         relay = FlvStreamRelay(
             ffmpeg_path=self.config.ffmpeg_path,
@@ -2075,14 +2097,24 @@ class AiPortService:
                 },
             )
 
-    @staticmethod
-    def _channel_sources(cam: PairedCameraState) -> dict[str, StreamProfile] | None:
+    def _channel_sources(self, cam: PairedCameraState) -> dict[str, StreamProfile] | None:
         """Discovered source of each channel, or None when every channel carries streamUrl.
 
         High is always the profile Protect paired. Medium and Low take the largest other profile
-        that fits them. A profile without a frame rate uses the paired one.
+        that fits them. A profile without a frame rate uses the paired one. With single_stream,
+        Medium and Low are downscaled from the paired stream instead, so the camera serves one.
         """
         paired = next((p for p in cam.profiles or () if p.url == cam.stream_url), None)
+        if self._single_stream(cam):
+            main = paired or StreamProfile(cam.stream_url, cam.width, cam.height, cam.fps)
+            if main.width > 0 and main.height > 0:
+                main = main if main.fps else replace(main, fps=cam.fps)
+                sources = {"video1": main}
+                for ch, max_width in _SCALED_MAX_WIDTH.items():
+                    w = min(max_width, main.width) // 2 * 2
+                    h = round(w * main.height / main.width / 2) * 2
+                    sources[ch] = StreamProfile(f"{_SCALED_SOURCE}{w}x{h}", w, h, main.fps)
+                return sources
         if paired is None:
             return None
         sources = {"video1": paired, **assign_channel_sources(cam.profiles or [], cam.stream_url)}
@@ -2126,7 +2158,12 @@ class AiPortService:
         if cam.relay is not None and cam.relay.rtsp_url != cam.stream_url:
             await cam.relay.stop()
             cam.relay = None
-        keep_paired = pairing or bool(by_url[cam.stream_url]) or bool(cam.relay and cam.relay.has_local_consumers)
+        keep_paired = (
+            pairing
+            or bool(by_url[cam.stream_url])
+            or bool(cam.relay and cam.relay.has_local_consumers)
+            or any(url.startswith(_SCALED_SOURCE) for url in by_url)
+        )
         if not keep_paired:
             if cam.relay is not None:
                 for ch_key in cam.relay.active_channels:
@@ -2783,7 +2820,8 @@ class AiPortService:
             try:
                 input_args = (
                     _LOCAL_FLV_INPUT if local is not None
-                    else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
+                    # Audio only: without this the camera also sends its video over this session.
+                    else ["-rtsp_transport", "tcp", "-allowed_media_types", "audio", "-i", cam.stream_url]
                 )
                 args = [
                     self.config.ffmpeg_path,

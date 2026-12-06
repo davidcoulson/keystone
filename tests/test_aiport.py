@@ -3163,6 +3163,92 @@ async def test_flv_relay_reencodes_h265_with_vaapi(tmp_path: Path):
         await server.wait_closed()
 
 
+async def test_flv_relay_scales_paired_relay_with_vaapi(tmp_path: Path):
+    """A scaled relay reads the paired relay's video over stdin, never the camera."""
+    from keystone.aiport_flv import FlvStreamRelay, build_extended_trailer, build_flv_tag
+
+    seen = tmp_path / "scale_args.txt"
+    fed = tmp_path / "scale_stdin.bin"
+    fake_ffmpeg = tmp_path / "fake_scale_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"open({str(seen)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+        f"open({str(fed)!r}, 'wb').write(sys.stdin.buffer.read(3))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    source = FlvStreamRelay(ffmpeg_path="/bin/false", device_id="CAM", rtsp_url="rtsp://192.0.2.10/s")
+    source.start = lambda: None  # type: ignore[method-assign]
+    source._avc_sequence = b"\x17\x00\x00\x00\x00seq"
+    frame = build_flv_tag(0x09, b"\x17\x01\x00\x00\x00frame", 0, extended=False)
+    source._gop = [(0, frame + build_extended_trailer(0))]
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM",
+        rtsp_url="keystone-scaled:640x360",
+        destination=f"tcp://127.0.0.1:{port}",
+        transcode_vaapi_device="/dev/dri/renderD128",
+        scale_source=lambda: source,
+        scale=(640, 360),
+    )
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            while not (fed.exists() and fed.stat().st_size and relay._consecutive_failures):
+                await asyncio.sleep(0.05)
+        args = seen.read_text()
+        assert "-i pipe:0" in args and "scale_vaapi=w=640:h=360" in args and "-an" in args
+        assert "rtsp" not in args and "h264_vaapi" in args
+        assert fed.read_bytes() == b"FLV"
+        # A failed encode retries instead of disabling the channel, and frees its subscription.
+        assert not relay.avc_incompatible and not source._local_subscribers
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_single_stream_scales_medium_and_low_from_paired_relay(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.aiport.single_stream = "112233445566"
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(svc, "_relay_transcode_device", lambda: "/dev/dri/renderD128")
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+
+    pair = {"deviceID": "112233445566", "streaming": True, "streamUrl": "rtsp://192.0.2.10/stream1"}
+    await svc._dispatch_rpc("OnvifStreamControl", pair)
+    cam = svc._cameras["112233445566"]
+    cam.width, cam.height, cam.fps = 2304, 1296, 15
+    try:
+        assert svc._channel_sizes(cam) == {
+            "video1": (2304, 1296, 15), "video2": (1280, 720, 15), "video3": (640, 360, 15),
+        }
+        for i, ch in enumerate(("video1", "video2", "video3")):
+            cam.channels[ch] = ("tcp://127.0.0.1:7550", f"s{i}")
+        await svc._sync_relays(cam)
+        assert cam.relay is not None and cam.relay.active_channels == ["video1"]
+        assert cam.relay.rtsp_url == "rtsp://192.0.2.10/stream1"
+        assert sorted(cam.source_relays) == ["keystone-scaled:1280x720", "keystone-scaled:640x360"]
+        for relay in cam.source_relays.values():
+            assert relay.scale_source is not None and relay.scale_source() is cam.relay
+        # Without Protect's High channel the paired relay still runs for the scaled ones.
+        cam.channels.pop("video1")
+        await svc._sync_relays(cam)
+        assert cam.relay is not None and cam.relay.has_local_consumers
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
 async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
     """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
     cfg = Config(state_dir=tmp_path / "state")

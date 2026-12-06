@@ -356,6 +356,9 @@ class AiPortConfig:
     # ALL or comma-separated Protect camera device IDs whose relay sends no audio to Protect
     # (works around Protect's RTSPS restream audio timestamp jump, seeARMS/keystone#241)
     relay_audio_off: str = ""
+    # ALL or comma-separated Protect camera device IDs that serve one camera stream: Medium and
+    # Low are downscaled from it with VA-API instead of opening the camera's other streams
+    single_stream: str = ""
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
@@ -1019,6 +1022,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_RELAY_AUDIO_OFF", cfg.aiport, "relay_audio_off", str),
+        ("AIPORT_SINGLE_STREAM", cfg.aiport, "single_stream", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
         ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
