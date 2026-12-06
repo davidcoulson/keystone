@@ -1983,8 +1983,15 @@ class AiPortService:
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted if paired else None,
+            transcode_vaapi_device=self._relay_transcode_device(),
         )
         return relay
+
+    def _relay_transcode_device(self) -> str:
+        accel = self.config.acceleration
+        if accel.enabled and accel.ffmpeg_hwaccel in {"auto", "vaapi"} and probe_vaapi_device(accel.ffmpeg_device):
+            return accel.ffmpeg_device
+        return ""
 
     @staticmethod
     def _local_flv_relay(cam: PairedCameraState) -> FlvStreamRelay | None:

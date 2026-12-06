@@ -3120,6 +3120,48 @@ async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio:
         await server.wait_closed()
 
 
+async def test_flv_relay_reencodes_h265_with_vaapi(tmp_path: Path):
+    from keystone.aiport_flv import FlvStreamRelay
+
+    seen = tmp_path / "transcode_args.txt"
+    fake_ffmpeg = tmp_path / "fake_h265_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if 'h264_vaapi' in sys.argv:\n"
+        f"    open({str(seen)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+        "    sys.exit(1)\n"
+        "print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
+        " file=sys.stderr)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM_HEVC",
+        rtsp_url="rtsp://192.0.2.10/stream",
+        destination=f"tcp://127.0.0.1:{port}",
+        include_audio=False,
+        transcode_vaapi_device="/dev/dri/renderD128",
+    )
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            while not seen.exists():
+                await asyncio.sleep(0.05)
+        args = seen.read_text()
+        assert "-hwaccel_device /dev/dri/renderD128" in args and "-tag:v 7" in args
+        assert args.index("-hwaccel") < args.index("-i ")
+        assert relay.transcoding and not relay.avc_incompatible
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
 async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
     """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
     cfg = Config(state_dir=tmp_path / "state")

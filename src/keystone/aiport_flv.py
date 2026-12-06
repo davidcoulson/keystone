@@ -127,6 +127,10 @@ class _AudioHeaderError(Exception):
     """FFmpeg stalled or exited before writing an FLV header with audio enabled."""
 
 
+class _TranscodeSwitch(Exception):
+    """Protect rejected the camera's codec; reconnect with a VA-API H.264 encode."""
+
+
 class _ClockProbeStartupError(Exception):
     """FFmpeg could not initialize its optional MP4 clock probe."""
 
@@ -386,8 +390,12 @@ class FlvStreamRelay:
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
+        transcode_vaapi_device: str = "",
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        # VA-API render node used to re-encode a non-H.264 (e.g. H.265) source as H.264.
+        self.transcode_vaapi_device = transcode_vaapi_device
+        self.transcoding = False
         self.device_id = device_id
         self.rtsp_url = rtsp_url
         self.destination = destination
@@ -786,6 +794,8 @@ class FlvStreamRelay:
             except asyncio.CancelledError:
                 raise
             except _ClockProbeStartupError:
+                delay = 0.0
+            except _TranscodeSwitch:
                 delay = 0.0  # Reconnect without the probe during its cooldown.
             except _AudioHeaderError as exc:
                 if self._stopped:
@@ -967,16 +977,26 @@ class FlvStreamRelay:
             "1000000",
             "-analyzeduration",
             "2000000",
-            "-i",
-            self.rtsp_url,
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
+        ]
+        if self.transcoding:
+            args.extend([
+                "-hwaccel", "vaapi", "-hwaccel_device", self.transcode_vaapi_device,
+                "-hwaccel_output_format", "vaapi",
+            ])
+        args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
+        if self.transcoding:
+            # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.
+            args.extend([
+                "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
+                "-b:v", "8M", "-maxrate", "12M", "-force_key_frames", "source",
+            ])
+        else:
+            args.extend(["-c:v", "copy"])
+        args.extend([
             # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
             "-tag:v",
             str(_FLV_AVC_CODEC_TAG),
-        ]
+        ])
         if self._use_audio:
             args.extend(["-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k"])
         else:
@@ -1072,6 +1092,13 @@ class FlvStreamRelay:
                 # FFmpeg can close stdout before its startup error arrives on stderr.
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
                 if _FLV_AVC_TAG_REJECTION in self._last_stderr:
+                    if self.transcode_vaapi_device and not self.transcoding:
+                        self.transcoding = True
+                        LOG.info(
+                            "FLV relay for %s: source is not H.264, re-encoding with VA-API (%s)",
+                            self.device_id, self.transcode_vaapi_device,
+                        )
+                        raise _TranscodeSwitch from exc
                     self.avc_incompatible = True
                     raise RuntimeError(
                         "AI Port live view and recording require H.264 (AVC). "
