@@ -22,7 +22,7 @@ import uuid
 import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,7 @@ from .aiport_detector import (
     parse_protect_zones,
 )
 from .aiport_flv import FlvStreamRelay, redact_credentials, redact_stream_urls, terminate_process
+from .aiport_onvif import StreamProfile, assign_channel_sources, discover_stream_profiles
 from .aiport_package import DFinePackageDetector, PackageCameraState
 from .auth import (
     AuthRateLimiter,
@@ -95,6 +96,8 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
+# ChangeVideoSettings waits this long for a pairing's ONVIF discovery (itself bounded to 5 s)
+ONVIF_DISCOVERY_WAIT_S = 6.0
 
 
 def _lookup_configured_camera_name(
@@ -238,6 +241,12 @@ class PairedCameraState:
     packages_detected: int = 0
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
+    # ONVIF profiles discovered for stream_url; None when not discovered
+    profiles: list[StreamProfile] | None = None
+    # Background ONVIF discovery for stream_url; it never runs under _cameras_lock
+    discovery_task: asyncio.Task[None] | None = None
+    # One relay per additional source URL; `relay` keeps carrying stream_url
+    source_relays: dict[str, FlvStreamRelay] = field(default_factory=dict)
 
 
 # Native Protect face scans run at most this often per camera while a person is visible.
@@ -779,9 +788,9 @@ class AiPortService:
                     "height": cam.height,
                     "fps": cam.fps,
                     "streamName": cam.stream_name,
-                    "relayRunning": bool(cam.relay and cam.relay.running),
-                    "channels": cam.relay.channel_status() if cam.relay else {},
-                    "bytesSent": cam.relay.bytes_sent if cam.relay else 0,
+                    "relayRunning": any(r.running for r in (cam.relay, *cam.source_relays.values()) if r),
+                    "channels": self._channel_status(cam),
+                    "bytesSent": sum(r.bytes_sent for r in (cam.relay, *cam.source_relays.values()) if r),
                     "framesAnalyzed": cam.frames_analyzed,
                     "eventsEmitted": cam.events_emitted,
                     "enabledTypes": sorted(cam.enabled_types),
@@ -1623,10 +1632,23 @@ class AiPortService:
                 return await self._handle_ui_stream_control(payload)
 
         if fn == "ChangeVideoSettings":
-            async with self._cameras_lock:
-                if not self._is_current(epoch):
-                    return {"status": "error", "description": "device reset"}
-                return await self._handle_change_video_settings(payload)
+            # Let the camera's current discovery settle first, so Protect is told each channel's
+            # real source size. Waiting holds no lock; a re-pair starts a new discovery, which
+            # is waited for too, within one overall bound.
+            dev_id = str(payload.get("deviceID") or "").strip().upper()
+            deadline = asyncio.get_running_loop().time() + ONVIF_DISCOVERY_WAIT_S
+            while True:
+                cam = self._cameras.get(dev_id)
+                task = cam.discovery_task if cam is not None else None
+                remaining = deadline - asyncio.get_running_loop().time()
+                if task is not None and not task.done() and remaining > 0:
+                    await asyncio.wait({task}, timeout=remaining)
+                    continue
+                async with self._cameras_lock:
+                    if not self._is_current(epoch):
+                        return {"status": "error", "description": "device reset"}
+                    if self._cameras.get(dev_id) is cam and (cam is None or cam.discovery_task is task):
+                        return await self._handle_change_video_settings(payload)
 
         if fn == "ChangeAudioEventsSettings":
             async with self._cameras_lock:
@@ -1850,13 +1872,14 @@ class AiPortService:
             else:
                 scheme, port = "rtsp", source["port"]
             payload = {**payload, "streamUrl": f"{scheme}://{host}:{port}/{source['uri']}"}
-        reply = await self._handle_onvif_stream_control(payload)
+        # Protect's own restream is not an ONVIF device: relay it as before, without discovery
+        reply = await self._handle_onvif_stream_control(payload, discover=not source)
         cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
         if cam is not None and source:
             cam.ui_source = source
         return reply
 
-    async def _handle_onvif_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_onvif_stream_control(self, payload: dict[str, Any], *, discover: bool = True) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         if not dev_id:
             return {"status": "error", "description": "missing deviceID"}
@@ -1874,6 +1897,12 @@ class AiPortService:
             cam.stream_url = stream_url
             cam.hwaccel_disabled = False
             url_changed = True
+        await self._cancel_discovery(cam)
+        # Profiles belong to the URL they were discovered for; an unchanged ONVIF URL keeps
+        # them until rediscovery reports otherwise.
+        sources_changed = cam.profiles is not None and (url_changed or not discover)
+        if sources_changed:
+            cam.profiles = None
 
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
@@ -1883,28 +1912,14 @@ class AiPortService:
         if url_changed:
             # Close any open speech event on the old stream; _sync_audio_vad restarts below.
             await self._stop_audio_vad(cam)
-            if cam.relay is not None:
-                await cam.relay.stop()
-                cam.relay = None
-            if cam.channels:
-                cam.relay = FlvStreamRelay(
-                    ffmpeg_path=self.config.ffmpeg_path,
-                    device_id=dev_id,
-                    rtsp_url=cam.stream_url,
-                    include_audio=cam.audio,
-                    audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
-                    client_ssl_context=self._client_ssl,
-                    expected_fingerprint=self.expected_fingerprint,
-                    clock_offset_ms=lambda: self._clock_offset_ms,
-                )
-                for ch_key, (ch_dest, ch_stream) in cam.channels.items():
-                    cam.relay.set_channel(ch_key, ch_dest, ch_stream)
-                cam.relay.start()
+            await self._sync_relays(cam)
             task = cam.analyzer_task
             cam.analyzer_task = None
             if task is not None and not task.done():
                 task.cancel()
                 await join_cancelled_task(task)
+        elif sources_changed:
+            await self._sync_relays(cam)
 
         self._ensure_analyzer(cam)
         await self._sync_audio_vad(cam)
@@ -1919,9 +1934,54 @@ class AiPortService:
             used_points,
         )
 
+        if discover:
+            # Reply now on streamUrl; discovered sources replace it when discovery finishes.
+            cam.discovery_task = asyncio.create_task(
+                self._discover_sources(cam, stream_url, self._state_epoch),
+                name=f"keystone-aiport-onvif-{dev_id}",
+            )
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
+
+    async def _discover_sources(self, cam: PairedCameraState, stream_url: str, epoch: int) -> None:
+        """Discover the paired camera's streams without holding the lock, then route its channels."""
+        try:
+            await self._apply_discovery(cam, stream_url, epoch, await discover_stream_profiles(stream_url))
+        except Exception:
+            LOG.exception("AI Port ONVIF routing failed for %s; channels keep their sources", cam.device_id)
+
+    async def _apply_discovery(
+        self, cam: PairedCameraState, stream_url: str, epoch: int, profiles: list[StreamProfile] | None
+    ) -> None:
+        LOG.info(
+            "AI Port ONVIF discovery for %s: %s",
+            cam.device_id,
+            ", ".join(f"{p.width}x{p.height}@{p.fps}" for p in profiles) if profiles else "unavailable",
+        )
+        async with self._cameras_lock:
+            # A reset, unpair, re-pair or new streamUrl while discovering makes this result stale.
+            if (
+                not self._is_current(epoch)
+                or self._cameras.get(cam.device_id) is not cam
+                or cam.stream_url != stream_url
+                or cam.discovery_task is not asyncio.current_task()
+            ):
+                return
+            cam.discovery_task = None
+            # No answer this time keeps the last profiles discovered for the same URL.
+            if profiles is None or profiles == cam.profiles:
+                return
+            cam.profiles = profiles
+            await self._sync_relays(cam)
+
+    @staticmethod
+    async def _cancel_discovery(cam: PairedCameraState) -> None:
+        task = cam.discovery_task
+        cam.discovery_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await join_cancelled_task(task)
 
     async def _emit_camera_ready(self, cam: PairedCameraState) -> None:
         dev_id = cam.device_id
@@ -1959,6 +2019,83 @@ class AiPortService:
                 },
             )
 
+    @staticmethod
+    def _channel_sources(cam: PairedCameraState) -> dict[str, StreamProfile] | None:
+        """Discovered source of each channel, or None when every channel carries streamUrl.
+
+        High is always the profile Protect paired. Medium and Low take the largest other profile
+        that fits them. A profile without a frame rate uses the paired one.
+        """
+        paired = next((p for p in cam.profiles or () if p.url == cam.stream_url), None)
+        if paired is None:
+            return None
+        sources = {"video1": paired, **assign_channel_sources(cam.profiles or [], cam.stream_url)}
+        return {ch: p if p.fps else replace(p, fps=cam.fps) for ch, p in sources.items()}
+
+    def _channel_sizes(self, cam: PairedCameraState) -> dict[str, tuple[int, int, int]]:
+        """(width, height, fps) to advertise per channel: its source's, else the nominal clamped size."""
+        sources = self._channel_sources(cam)
+        if sources is not None:
+            return {ch: (p.width, p.height, p.fps) for ch, p in sources.items()}
+        return {
+            "video1": (cam.width, cam.height, cam.fps),
+            "video2": (min(1280, cam.width), min(720, cam.height), cam.fps),
+            "video3": (min(640, cam.width), min(360, cam.height), cam.fps),
+        }
+
+    def _channel_status(self, cam: PairedCameraState) -> dict[str, dict[str, object]]:
+        """Per-channel status from every relay, with the size of each discovered source."""
+        channels: dict[str, dict[str, object]] = {}
+        sources = self._channel_sources(cam) or {}
+        for relay in (cam.relay, *cam.source_relays.values()):
+            for ch, info in (relay.channel_status() if relay else {}).items():
+                src = sources.get(ch)
+                channels[ch] = {**info, "width": src.width, "height": src.height, "fps": src.fps} if src else info
+        return channels
+
+    def _new_relay(self, cam: PairedCameraState, rtsp_url: str) -> FlvStreamRelay:
+        return FlvStreamRelay(
+            ffmpeg_path=self.config.ffmpeg_path,
+            device_id=cam.device_id,
+            rtsp_url=rtsp_url,
+            include_audio=cam.audio,
+            audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
+            client_ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint,
+            clock_offset_ms=lambda: self._clock_offset_ms,
+        )
+
+    async def _sync_relays(self, cam: PairedCameraState) -> None:
+        """Run one copy relay per source URL, carrying the active channels assigned to it.
+
+        A channel's source is its discovered ONVIF profile, else the pairing streamUrl (`cam.relay`).
+        Relays whose source and channels are unchanged keep running, so opening or closing one
+        channel never interrupts another.
+        """
+        sources = self._channel_sources(cam) or {}
+        by_url: dict[str, dict[str, tuple[str, str]]] = {}
+        for ch_key, value in cam.channels.items():
+            src = sources.get(ch_key)
+            by_url.setdefault(src.url if src else cam.stream_url, {})[ch_key] = value
+        current = dict(cam.source_relays)
+        if cam.relay is not None:
+            current.setdefault(cam.relay.rtsp_url, cam.relay)
+        relays: dict[str, FlvStreamRelay] = {}
+        for url, relay in current.items():
+            if url not in by_url:
+                await relay.stop()
+        for url, channels in by_url.items():
+            relay = current.get(url) or self._new_relay(cam, url)
+            for ch_key in relay.active_channels:
+                if ch_key not in channels:
+                    relay.remove_channel(ch_key)
+            for ch_key, (dest, stream_name) in channels.items():
+                relay.set_channel(ch_key, dest, stream_name)
+            relay.start()
+            relays[url] = relay
+        cam.relay = relays.pop(cam.stream_url, None)
+        cam.source_relays = relays
+
     async def _handle_change_video_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         video = payload.get("video") if isinstance(payload.get("video"), dict) else {}
@@ -1985,33 +2122,9 @@ class AiPortService:
 
                 if dest.startswith("file:///dev/null"):
                     cam.channels.pop(ch_key, None)
-                    if cam.relay is not None:
-                        cam.relay.remove_channel(ch_key)
                 else:
                     cam.channels[ch_key] = (dest, stream_name)
-                    if cam.relay is None or cam.relay.rtsp_url != cam.stream_url:
-                        if cam.relay is not None:
-                            await cam.relay.stop()
-                        cam.relay = FlvStreamRelay(
-                            ffmpeg_path=self.config.ffmpeg_path,
-                            device_id=dev_id,
-                            rtsp_url=cam.stream_url,
-                            include_audio=cam.audio,
-                            audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
-                            client_ssl_context=self._client_ssl,
-                            expected_fingerprint=self.expected_fingerprint,
-                            clock_offset_ms=lambda: self._clock_offset_ms,
-                        )
-                        for existing_ch, (ex_dest, ex_stream) in cam.channels.items():
-                            cam.relay.set_channel(existing_ch, ex_dest, ex_stream)
-                        cam.relay.start()
-                    else:
-                        cam.relay.set_channel(ch_key, dest, stream_name)
-                        cam.relay.start()
-
-            if not cam.channels and cam.relay is not None:
-                await cam.relay.stop()
-                cam.relay = None
+            await self._sync_relays(cam)
 
             # Keep legacy primary fields aligned with video1 (or first active channel) for status()
             primary_key = "video1" if "video1" in cam.channels else next(iter(cam.channels), "")
@@ -2025,14 +2138,15 @@ class AiPortService:
             v1_dest, v1_stream = cam.channels.get("video1", ("", f"{dev_id}_0"))
             v2_dest, v2_stream = cam.channels.get("video2", ("", f"{dev_id}_1"))
             v3_dest, v3_stream = cam.channels.get("video3", ("", f"{dev_id}_2"))
+            sizes = self._channel_sizes(cam)
             return {
                 "audio": self._audio_settings_payload(enabled=cam.audio),
                 "video": {
                     "video1": self._video_channel_payload(
                         name="video1",
-                        width=cam.width,
-                        height=cam.height,
-                        fps=cam.fps,
+                        width=sizes["video1"][0],
+                        height=sizes["video1"][1],
+                        fps=sizes["video1"][2],
                         max_bitrate=6000000,
                         stream_id=1,
                         stream_ordinal=0,
@@ -2041,9 +2155,9 @@ class AiPortService:
                     ),
                     "video2": self._video_channel_payload(
                         name="video2",
-                        width=min(1280, cam.width),
-                        height=min(720, cam.height),
-                        fps=cam.fps,
+                        width=sizes["video2"][0],
+                        height=sizes["video2"][1],
+                        fps=sizes["video2"][2],
                         max_bitrate=2500000,
                         stream_id=2,
                         stream_ordinal=1,
@@ -2052,9 +2166,9 @@ class AiPortService:
                     ),
                     "video3": self._video_channel_payload(
                         name="video3",
-                        width=min(640, cam.width),
-                        height=min(360, cam.height),
-                        fps=cam.fps,
+                        width=sizes["video3"][0],
+                        height=sizes["video3"][1],
+                        fps=sizes["video3"][2],
                         max_bitrate=1000000,
                         stream_id=3,
                         stream_ordinal=2,
@@ -2371,10 +2485,15 @@ class AiPortService:
             await join_cancelled_task(task)
         await self._flush_audio_leave(cam)
 
+    @staticmethod
+    def _clock_relay(cam: PairedCameraState) -> FlvStreamRelay | None:
+        """The relay whose clock stamps events: the paired stream's, else any running source's."""
+        return cam.relay or next(iter(cam.source_relays.values()), None)
+
     def _audio_clocks(self, cam: PairedCameraState) -> tuple[int, int, int]:
         now_mono = time.monotonic()
-        if cam.relay is not None:
-            wall_ms, stream_ms = cam.relay.current_clocks()
+        if (relay := self._clock_relay(cam)) is not None:
+            wall_ms, stream_ms = relay.current_clocks()
         else:
             wall_ms = int(time.time() * 1000) + self._clock_offset_ms
             stream_ms = int((now_mono - self._started_at) * 1000)
@@ -2747,10 +2866,13 @@ class AiPortService:
             await asyncio.sleep(delay)
 
     async def _stop_camera_pipelines(self, cam: PairedCameraState) -> None:
+        await self._cancel_discovery(cam)
         await self._stop_audio_vad(cam)
-        if cam.relay is not None:
-            await cam.relay.stop()
-            cam.relay = None
+        for relay in (cam.relay, *cam.source_relays.values()):
+            if relay is not None:
+                await relay.stop()
+        cam.relay = None
+        cam.source_relays = {}
         task = cam.analyzer_task
         cam.analyzer_task = None
         if task is not None:
@@ -3186,8 +3308,8 @@ class AiPortService:
                         sampled_ms = (frames_this_run - 1) * 1000 / detect_fps
                         cam.analyzer_timeline_ms = run_timeline_start_ms + max(sampled_ms, read_wait_ms)
                         # Stamp this frame before inference can advance the relay clock.
-                        if cam.relay is not None:
-                            wall_ms, stream_ms = cam.relay.current_clocks()
+                        if (relay := self._clock_relay(cam)) is not None:
+                            wall_ms, stream_ms = relay.current_clocks()
                         else:
                             wall_ms = int(time.time() * 1000) + self._clock_offset_ms
                             stream_ms = int((now_mono - self._started_at) * 1000)
