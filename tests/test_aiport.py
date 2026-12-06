@@ -3549,7 +3549,7 @@ async def test_factory_reset_reader_commits_before_close(tmp_path: Path):
     class _FakeSession:
         closed = False
 
-        def ws_connect(self, *args: Any, **kwargs: Any) -> _FrameWS:
+        async def ws_connect(self, *args: Any, **kwargs: Any) -> _FrameWS:
             return ws
 
         async def close(self) -> None:
@@ -3567,6 +3567,34 @@ async def test_factory_reset_reader_commits_before_close(tmp_path: Path):
     assert ws.closed is True
     replies = [frame for frame in ws.sent if frame.get("inResponseTo") == 7]
     assert replies and replies[0]["payload"] == {"status": "ok"}
+    await svc.stop()
+
+
+async def test_connect_once_times_out_a_stalled_handshake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    monkeypatch.setattr(aiport, "WS_HANDSHAKE_TIMEOUT_S", 0.05)
+
+    class _StalledSession:
+        closed = False
+
+        async def ws_connect(self, *args: Any, **kwargs: Any) -> Any:
+            await asyncio.Event().wait()  # The controller never answers the upgrade.
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._session = _StalledSession()  # type: ignore[assignment]
+    task = asyncio.create_task(svc._connect_once())
+    done, _ = await asyncio.wait({task}, timeout=2)
+    assert task in done, "_connect_once still waiting on a stalled handshake"
+    with pytest.raises(TimeoutError):
+        task.result()
+    assert svc.connected is False
     await svc.stop()
 
 
