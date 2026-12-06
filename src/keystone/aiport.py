@@ -2820,8 +2820,7 @@ class AiPortService:
             try:
                 input_args = (
                     _LOCAL_FLV_INPUT if local is not None
-                    # Audio only: without this the camera also sends its video over this session.
-                    else ["-rtsp_transport", "tcp", "-allowed_media_types", "audio", "-i", cam.stream_url]
+                    else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
                 )
                 args = [
                     self.config.ffmpeg_path,
