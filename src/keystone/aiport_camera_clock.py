@@ -51,12 +51,21 @@ class CameraClock:
         args = args.copy()
         args.insert(1, "-copyts")
         output = args.index("-an")
-        args[output:output] = [
+        args[output:output] = CameraClock.probe_output_args(probe_fd)
+        return CameraClock.frame_stats_args(args)
+
+    @staticmethod
+    def probe_output_args(probe_fd: int) -> list[str]:
+        return [
             "-map", "0:v:0", "-c:v", "copy",
             "-movflags", "+empty_moov+frag_every_frame",
             "-video_track_timescale", str(VIDEO_TIMESCALE), "-write_prft", "wallclock",
             "-flush_packets", "1", "-f", "mp4", f"pipe:{probe_fd}",
         ]
+
+    @staticmethod
+    def frame_stats_args(args: list[str]) -> list[str]:
+        args = args.copy()
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
@@ -178,16 +187,19 @@ class CameraClock:
                 del tail[:-4096]
         return bytes(tail)
 
-    async def frame_timestamp(self, read_wall_ms: int, read_mono_ms: int) -> tuple[int, object | None]:
+    async def frame_timestamp(
+        self, read_wall_ms: int, read_mono_ms: int, *, pts_source: CameraClock | None = None,
+    ) -> tuple[int, object | None]:
         """Return the timestamp and its calibration identity, or None for read time."""
-        if not self.failed:
+        source = self if pts_source is None else pts_source
+        if not source.failed:
             try:
-                pts_ms = await asyncio.wait_for(self.frame_times.get(), timeout=0.5)
+                pts_ms = await asyncio.wait_for(source.frame_times.get(), timeout=0.5)
             except TimeoutError:
                 # Losing one PTS makes the remaining FIFO association unsafe.
-                self.failed = True
+                source.failed = True
             else:
-                calibration = self._calibration_for_pts(pts_ms)
+                calibration = None if self.failed else self._calibration_for_pts(pts_ms)
                 if calibration is not None:
                     pts_origin_ms, epoch = calibration
                     # Arrival calibration stays on the monotonic clock. Apply host

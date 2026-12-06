@@ -497,6 +497,30 @@ FAKE_FFMPEG = """
 import sys, time, struct, math
 url = sys.argv[sys.argv.index("-i") + 1]
 out = sys.stdout.buffer
+if "-tag:v" in sys.argv:
+    def tag(kind, payload, ts):
+        size = len(payload)
+        return (
+            bytes([kind]) + size.to_bytes(3, "big") + ts.to_bytes(3, "big")
+            + bytes(4) + payload + (11 + size).to_bytes(4, "big")
+        )
+    out.write(b"FLV" + bytes([1, 5, 0, 0, 0, 9, 0, 0, 0, 0]))
+    out.write(tag(8, bytes.fromhex("af001190"), 0))
+    for ts in range(0, 60000, 20):
+        out.write(tag(9, bytes.fromhex("17010000000000000165"), ts))
+        out.write(tag(8, bytes.fromhex("af0142"), ts))
+        out.flush()
+        time.sleep(0.02)
+    sys.exit(0)
+if url == "pipe:0":
+    source = sys.stdin.buffer
+    assert source.read(13) == b"FLV" + bytes([1, 4, 0, 0, 0, 9, 0, 0, 0, 0])
+    for expected in ("af001190", "af0142"):
+        tag_header = source.read(11)
+        assert tag_header[0] == 8
+        assert source.read(int.from_bytes(tag_header[1:4], "big")).hex() == expected
+        source.read(4)
+    url = "speech-hold"
 def write(seconds, amp):
     n = int(16000 * seconds)
     out.write(struct.pack("<%dh" % n, *[int(amp * 32767 * math.sin(i * 0.2)) for i in range(n)]))
