@@ -2850,12 +2850,13 @@ async def test_flv_relay_reencodes_h265_with_vaapi(tmp_path: Path):
     try:
         relay.start()
         async with asyncio.timeout(3):
-            while not seen.exists():
+            while not relay.avc_incompatible:
                 await asyncio.sleep(0.05)
         args = seen.read_text()
         assert "-hwaccel_device /dev/dri/renderD128" in args and "-tag:v 7" in args
         assert args.index("-hwaccel") < args.index("-i ")
-        assert relay.transcoding and not relay.avc_incompatible
+        # The fake encode fails, so the relay gives up and analysis can use direct RTSP.
+        assert relay.transcoding and "VA-API failed" in (relay.last_error or "")
     finally:
         await relay.stop()
         server.close()
