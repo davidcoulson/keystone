@@ -4325,3 +4325,14 @@ async def test_analyzer_loop_passes_camera_size_to_decoder_threads(tmp_path, mon
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
     args = launched[0]
     assert args[args.index("-threads") + 1] == threads
+
+
+def test_relay_audio_off_lists_camera_ids(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.audio = True
+    assert svc._relay_audio(cam)
+    svc.config.aiport.relay_audio_off = f"OTHER, {cam.device_id.lower()}"
+    assert not svc._relay_audio(cam)
+    assert svc._create_camera_relay(cam).include_audio is False
+    svc.config.aiport.relay_audio_off = "all"
+    assert not svc._relay_audio(cam)

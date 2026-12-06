@@ -1925,6 +1925,10 @@ class AiPortService:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
         return target in {"ALL", cam.device_id}
 
+    def _relay_audio(self, cam: PairedCameraState) -> bool:
+        off = {v.strip().upper() for v in str(self.config.aiport.relay_audio_off or "").split(",")}
+        return cam.audio and not ({"ALL", cam.device_id.upper()} & off)
+
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
@@ -1934,7 +1938,7 @@ class AiPortService:
             ffmpeg_path=self.config.ffmpeg_path,
             device_id=cam.device_id,
             rtsp_url=cam.stream_url,
-            include_audio=cam.audio,
+            include_audio=self._relay_audio(cam),
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
