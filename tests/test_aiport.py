@@ -2820,6 +2820,41 @@ async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio:
         await server.wait_closed()
 
 
+async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
+    """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+
+    pair = {
+        "deviceID": "112233445566",
+        "streaming": True,
+        "streamUrl": "rtsp://192.0.2.10/stream",
+        "audio": True,
+    }
+    await svc._dispatch_rpc("OnvifStreamControl", pair)
+    cam = svc._cameras["112233445566"]
+    first_relay = cam.relay
+    assert first_relay is not None
+    cam.channels["video1"] = ("tcp://127.0.0.1:7550", "112233445566_0")
+    first_relay.avc_incompatible = True
+
+    try:
+        reply = await svc._dispatch_rpc("OnvifStreamControl", pair)
+        assert reply == {"status": "started", "usedPoints": 3}
+        assert cam.relay is not None and cam.relay is not first_relay
+        assert not cam.relay.avc_incompatible
+        assert cam.relay.active_channels == ["video1"]
+        assert AiPortService._local_flv_relay(cam) is cam.relay
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
 async def test_flv_relay_recovers_from_clock_probe_startup_failure(monkeypatch):
     relay = aiport_flv.FlvStreamRelay(
         ffmpeg_path="ffmpeg", device_id="CAM_CLOCK", rtsp_url="rtsp://192.0.2.10/stream",

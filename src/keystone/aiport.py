@@ -1878,7 +1878,11 @@ class AiPortService:
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
             self._cameras[dev_id] = cam
-        elif cam.stream_url != stream_url or cam.audio != audio:
+        elif (
+            cam.stream_url != stream_url
+            or cam.audio != audio
+            or getattr(cam.relay, "avc_incompatible", False)
+        ):
             await self._stop_camera_pipelines(cam)
             cam.stream_url = stream_url
             cam.hwaccel_disabled = False
