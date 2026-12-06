@@ -10,14 +10,18 @@ malformed, slow or ambiguous returns ``None`` so the caller keeps relaying the p
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import ipaddress
 import logging
+import os
 import socket
 import uuid
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 from dataclasses import dataclass
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from datetime import UTC, datetime, timedelta
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
 import aiohttp
@@ -53,7 +57,17 @@ _PROBE = (
 )
 _SOAP = (
     '<?xml version="1.0" encoding="UTF-8"?>'
-    '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>{body}</s:Body></s:Envelope>'
+    '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">{header}<s:Body>{body}</s:Body></s:Envelope>'
+)
+_WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-"
+_SECURITY = (
+    '<s:Header><Security s:mustUnderstand="1" xmlns="' + _WSSE + 'wssecurity-secext-1.0.xsd">'
+    "<UsernameToken><Username>{user}</Username>"
+    '<Password Type="' + _WSSE + 'username-token-profile-1.0#PasswordDigest">{digest}</Password>'
+    '<Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0'
+    '#Base64Binary">{nonce}</Nonce>'
+    '<Created xmlns="' + _WSSE + 'wssecurity-utility-1.0.xsd">{created}</Created>'
+    "</UsernameToken></Security></s:Header>"
 )
 _MEDIA = "http://www.onvif.org/ver10/media/wsdl"
 
@@ -110,6 +124,41 @@ def _identity(parts: SplitResult) -> tuple[str, str, int | None, str, str]:
     return (scheme, (parts.hostname or "").lower(), port, parts.path, parts.query)
 
 
+def security_header(username: str, password: str, clock_offset: timedelta = timedelta(0)) -> str:
+    """ONVIF WS-Security UsernameToken (password digest); most cameras require it for GetProfiles.
+
+    `clock_offset` (camera UTC minus ours) stamps it in the camera's time, since cameras reject
+    a token whose creation time is far from their own clock.
+    """
+    if not username:
+        return ""
+    nonce = os.urandom(16)
+    created = (datetime.now(UTC) + clock_offset).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    digest = hashlib.sha1(nonce + created.encode() + password.encode()).digest()
+    return _SECURITY.format(
+        user=escape(username),
+        digest=base64.b64encode(digest).decode(),
+        nonce=base64.b64encode(nonce).decode(),
+        created=created,
+    )
+
+
+def parse_device_time(root: ET.Element) -> datetime | None:
+    """The UTC time in a GetSystemDateAndTime response, or None."""
+    utc = _find(root, "UTCDateTime")
+    if utc is None:
+        return None
+    try:
+        date_el, time_el = _find(utc, "Date"), _find(utc, "Time")
+        if date_el is None or time_el is None:
+            return None
+        y, mo, d = (int(_text(date_el, k)) for k in ("Year", "Month", "Day"))
+        h, mi, sec = (int(_text(time_el, k)) for k in ("Hour", "Minute", "Second"))
+        return datetime(y, mo, d, h, mi, sec, tzinfo=UTC)
+    except ValueError:
+        return None
+
+
 def _with_userinfo_of(parts: SplitResult, source: SplitResult) -> str:
     """A same-host profile URI with the credentials Protect paired the camera with, if any."""
     userinfo = source.netloc.rpartition("@")[0]
@@ -157,12 +206,17 @@ async def _discover(stream_url: str, host: str, timeout: float) -> list[StreamPr
     device = await asyncio.to_thread(_probe_device_service, host, timeout)
     if not device:
         return None
+    # Sign with the credentials Protect paired the camera with (the ONVIF login on most cameras)
+    paired_parts = urlsplit(stream_url)
+    username, password = unquote(paired_parts.username or ""), unquote(paired_parts.password or "")
+    clock_offset = timedelta(0)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
 
-        async def call(url: str, body: str) -> ET.Element:
+        async def call(url: str, body: str, *, signed: bool = True) -> ET.Element:
+            header = security_header(username, password, clock_offset) if signed else ""
             async with session.post(
                 url,
-                data=_SOAP.format(body=body),
+                data=_SOAP.format(header=header, body=body),
                 headers={"Content-Type": "application/soap+xml"},
                 allow_redirects=False,
             ) as resp:
@@ -174,6 +228,15 @@ async def _discover(stream_url: str, host: str, timeout: float) -> list[StreamPr
                         raise ValueError("oversized ONVIF response")
                 return _xml(bytes(body))
 
+        if username:
+            try:
+                device_time = parse_device_time(
+                    await call(device, '<GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/>', signed=False)
+                )
+            except (OSError, TimeoutError, aiohttp.ClientError, ET.ParseError, ValueError):
+                device_time = None
+            if device_time is not None:
+                clock_offset = device_time - datetime.now(UTC)
         caps = await call(
             device,
             '<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>Media</Category></GetCapabilities>',

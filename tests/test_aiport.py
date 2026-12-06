@@ -4636,3 +4636,40 @@ def test_relay_audio_off_lists_camera_ids(tmp_path):
     assert svc._create_camera_relay(cam).include_audio is False
     svc.config.aiport.relay_audio_off = "all"
     assert not svc._relay_audio(cam)
+
+
+def test_onvif_security_header_digest():
+    import base64
+    import hashlib
+    import re
+
+    from keystone.aiport_onvif import security_header
+
+    assert security_header("", "secret") == ""
+    header = security_header("a<b", "p@ss")
+    assert "<Username>a&lt;b</Username>" in header
+    nonce = base64.b64decode(re.search(r"<Nonce[^>]*>([^<]+)<", header)[1])
+    created = re.search(r"<Created[^>]*>([^<]+)<", header)[1]
+    digest = re.search(r"<Password[^>]*>([^<]+)<", header)[1]
+    assert digest == base64.b64encode(hashlib.sha1(nonce + created.encode() + b"p@ss").digest()).decode()
+
+
+def test_onvif_device_time_sets_token_creation_time():
+    import re
+    from datetime import UTC, datetime, timedelta
+
+    from keystone.aiport_onvif import _xml, parse_device_time, security_header
+
+    reply = _xml(
+        '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema">'
+        "<e:Body><GetSystemDateAndTimeResponse><SystemDateAndTime><tt:UTCDateTime>"
+        "<tt:Time><tt:Hour>12</tt:Hour><tt:Minute>10</tt:Minute><tt:Second>35</tt:Second></tt:Time>"
+        "<tt:Date><tt:Year>2026</tt:Year><tt:Month>12</tt:Month><tt:Day>6</tt:Day></tt:Date>"
+        "</tt:UTCDateTime></SystemDateAndTime></GetSystemDateAndTimeResponse></e:Body></e:Envelope>"
+    )
+    assert parse_device_time(reply) == datetime(2026, 12, 6, 12, 10, 35, tzinfo=UTC)
+    assert parse_device_time(_xml("<a><UTCDateTime><Date/></UTCDateTime></a>")) is None
+
+    created = re.search(r"<Created[^>]*>([^<]+)<", security_header("u", "p", timedelta(hours=-3)))[1]
+    stamped = datetime.strptime(created, "%Y-%m-%dT%H:%M:%S.000Z").replace(tzinfo=UTC)
+    assert abs(stamped - (datetime.now(UTC) - timedelta(hours=3))) < timedelta(seconds=5)
