@@ -198,6 +198,9 @@ export interface ChannelInfo {
   streamName?: string
   connected?: boolean
   bytesSent?: number
+  width?: number
+  height?: number
+  fps?: number
 }
 
 export interface PairedCamera {

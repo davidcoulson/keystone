@@ -76,11 +76,12 @@ function Channels({ cam }: { cam: CameraView }) {
               )}
             >
               <StatusDot tone={ch.connected ? "ok" : "off"} />
-              {ch.name}
+              {ch.resolution || ch.name}
+              {ch.resolution && ch.fps ? <span className="text-muted-foreground">· {ch.fps} fps</span> : null}
             </span>
           </TooltipTrigger>
           <TooltipContent>
-            {ch.connected ? "Streaming" : "Idle"} · {fmtBytes(ch.bytes)} relayed
+            {ch.resolution ? `${ch.name} · ` : ""}{ch.connected ? "Streaming" : "Idle"} · {fmtBytes(ch.bytes)} relayed
             <span className="block font-mono opacity-70">{ch.stream}</span>
           </TooltipContent>
         </Tooltip>
