@@ -101,7 +101,7 @@ function Inputs({ cam }: { cam: CameraView }) {
 }
 
 function Channels({ cam }: { cam: CameraView }) {
-  const audio = cam.channels.some((ch) => ch.audio)
+  const audio = cam.channels.find((ch) => ch.audio)
   return (
     <div className="flex flex-wrap gap-1">
       {cam.channels.map((ch) => (
@@ -131,9 +131,10 @@ function Channels({ cam }: { cam: CameraView }) {
       {audio && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <span className={CHIP}>
-              <AudioLines className="size-3 text-muted-foreground" strokeWidth={1.75} />
+            <span className={cn(CHIP, !audio.connected && "text-muted-foreground")}>
+              <StatusDot tone={audio.connected ? "ok" : "off"} />
               audio
+              <AudioLines className="size-3 text-muted-foreground" strokeWidth={1.75} />
             </span>
           </TooltipTrigger>
           <TooltipContent>Camera audio, sent with the High channel; it also feeds sound detection</TooltipContent>
