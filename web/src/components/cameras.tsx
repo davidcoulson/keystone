@@ -206,19 +206,21 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                       </Tooltip>
                       <div className="min-w-0">
                         <p className="truncate font-medium">{cam.name}</p>
-                        {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                        {(cam.showId || cam.hwaccelLabel) && (
+                          <div className="flex items-center gap-1.5">
+                            {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                            {cam.hwaccelLabel && (
+                              <SoftBadge tone="info" className="h-4 px-1.5 text-[10px]" title={`Hardware video decode via ${cam.hwaccelLabel}`}>
+                                {cam.hwaccelLabel}
+                              </SoftBadge>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </TableCell>
                   <TableCell className="hidden sm:table-cell">
-                    <div className="flex items-center gap-2">
-                      <Inputs cam={cam} />
-                      {cam.hwaccelLabel && (
-                        <SoftBadge tone="info" title={`Hardware video decode via ${cam.hwaccelLabel}`}>
-                          {cam.hwaccelLabel}
-                        </SoftBadge>
-                      )}
-                    </div>
+                    <Inputs cam={cam} />
                   </TableCell>
                   <TableCell className="hidden lg:table-cell">
                     <Channels cam={cam} />
