@@ -63,7 +63,45 @@ function DetectionIcons({ cam }: { cam: CameraView }) {
   )
 }
 
+const CHIP = "inline-flex h-6 items-center gap-1.5 rounded-md border bg-background px-2 font-mono text-[11px]"
+
+function Inputs({ cam }: { cam: CameraView }) {
+  if (!cam.inputs) {
+    return (
+      <span className="font-mono text-xs tabular">
+        {cam.resolution}
+        {cam.fps ? <span className="text-muted-foreground"> · {cam.fps} fps</span> : null}
+      </span>
+    )
+  }
+  return (
+    <div className="flex flex-wrap gap-1">
+      {cam.inputs.map((input, i) => (
+        <Tooltip key={`${input.path}-${i}`}>
+          <TooltipTrigger asChild>
+            <span className={cn(CHIP, input.audioOnly && "text-muted-foreground")}>
+              {input.path.replace(/^\//, "") || "stream"}
+              {input.audioOnly ? (
+                <span className="text-muted-foreground">· for audio</span>
+              ) : input.resolution ? (
+                <span className="text-muted-foreground">· {input.resolution}{input.fps ? ` · ${input.fps} fps` : ""}</span>
+              ) : null}
+              {input.audio && !input.audioOnly && <AudioLines className="size-3 text-muted-foreground" strokeWidth={1.75} />}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            {input.audioOnly
+              ? "Sound detection opens this extra camera session because the relay carries no audio"
+              : `One session on the camera${input.audio ? ", video and audio" : ", video only"}`}
+          </TooltipContent>
+        </Tooltip>
+      ))}
+    </div>
+  )
+}
+
 function Channels({ cam }: { cam: CameraView }) {
+  const audio = cam.channels.some((ch) => ch.audio)
   return (
     <div className="flex flex-wrap gap-1">
       {cam.channels.map((ch) => (
@@ -78,14 +116,29 @@ function Channels({ cam }: { cam: CameraView }) {
               <StatusDot tone={ch.connected ? "ok" : "off"} />
               {ch.resolution || ch.name}
               {ch.resolution && ch.fps ? <span className="text-muted-foreground">· {ch.fps} fps</span> : null}
+              {ch.scaled && <span className="text-info">GPU</span>}
             </span>
           </TooltipTrigger>
           <TooltipContent>
             {ch.resolution ? `${ch.name} · ` : ""}{ch.connected ? "Streaming" : "Idle"} · {fmtBytes(ch.bytes)} relayed
+            <span className="block">
+              {ch.scaled ? "Downscaled from the camera stream on the GPU" : "Camera stream, passed through"}
+            </span>
             <span className="block font-mono opacity-70">{ch.stream}</span>
           </TooltipContent>
         </Tooltip>
       ))}
+      {audio && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className={CHIP}>
+              <AudioLines className="size-3 text-muted-foreground" strokeWidth={1.75} />
+              audio
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>Camera audio, sent with the High channel; it also feeds sound detection</TooltipContent>
+        </Tooltip>
+      )}
     </div>
   )
 }
@@ -126,8 +179,10 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="h-10 pl-4 text-xs font-medium text-muted-foreground">Camera</TableHead>
-                <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground sm:table-cell">Stream</TableHead>
-                <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground lg:table-cell">Channels</TableHead>
+                <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground sm:table-cell"
+                  title="Streams Keystone opens on the camera">From camera</TableHead>
+                <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground lg:table-cell"
+                  title="What Keystone sends to Protect">To Protect</TableHead>
                 <TableHead className="h-10 text-xs font-medium text-muted-foreground">Detections</TableHead>
                 <TableHead className="hidden h-10 text-right text-xs font-medium text-muted-foreground md:table-cell" title="Frames analyzed since Keystone started">Frames</TableHead>
                 <TableHead className="h-10 pr-4 text-right text-xs font-medium text-muted-foreground"
@@ -157,10 +212,7 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                   </TableCell>
                   <TableCell className="hidden sm:table-cell">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs tabular">
-                        {cam.resolution}
-                        {cam.fps ? <span className="text-muted-foreground"> · {cam.fps} fps</span> : null}
-                      </span>
+                      <Inputs cam={cam} />
                       {cam.hwaccelLabel && (
                         <SoftBadge tone="info" title={`Hardware video decode via ${cam.hwaccelLabel}`}>
                           {cam.hwaccelLabel}

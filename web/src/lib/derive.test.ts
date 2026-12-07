@@ -573,6 +573,37 @@ describe("cameras", () => {
     ])
   })
 
+  it("lists the camera streams Keystone opens and which Protect channels are downscaled", () => {
+    const [cam, old] = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          {
+            deviceId: "a",
+            inputs: [
+              { path: "/stream1", width: 2304, height: 1296, fps: 15, audio: false, use: "relay" },
+              { path: "/stream1", audio: true, use: "audio" },
+            ],
+            channels: {
+              video1: { connected: true, width: 2304, height: 1296, scaled: false, audio: true },
+              video3: { connected: true, width: 640, height: 360, scaled: true, audio: false },
+            },
+          },
+          { deviceId: "b", channels: { video1: { connected: true } } },
+        ],
+      },
+    })
+    expect(cam.inputs).toEqual([
+      { path: "/stream1", resolution: "2304×1296", fps: 15, audio: false, audioOnly: false },
+      { path: "/stream1", resolution: "", fps: 0, audio: true, audioOnly: true },
+    ])
+    expect(cam.channels.map((c) => [c.name, c.scaled, c.audio])).toEqual([
+      ["video1", false, true],
+      ["video3", true, false],
+    ])
+    expect(old.inputs).toBeNull()
+  })
+
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {
     const cameras = deriveCameras({
       aiport: {

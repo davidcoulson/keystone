@@ -803,6 +803,7 @@ class AiPortService:
                     "streamName": cam.stream_name,
                     "relayRunning": any(r.running for r in (cam.relay, *cam.source_relays.values()) if r),
                     "channels": self._channel_status(cam),
+                    "inputs": self._camera_inputs(cam),
                     "bytesSent": sum(r.bytes_sent for r in (cam.relay, *cam.source_relays.values()) if r),
                     "framesAnalyzed": cam.frames_analyzed,
                     "eventsEmitted": cam.events_emitted,
@@ -2138,8 +2139,30 @@ class AiPortService:
         for relay in (cam.relay, *cam.source_relays.values()):
             for ch, info in (relay.channel_status() if relay else {}).items():
                 src = sources.get(ch)
+                info = {**info, "scaled": relay.scale_source is not None, "audio": relay.audio_active}
                 channels[ch] = {**info, "width": src.width, "height": src.height, "fps": src.fps} if src else info
         return channels
+
+    def _camera_inputs(self, cam: PairedCameraState) -> list[dict[str, object]]:
+        """Streams Keystone opens on the camera itself (scaled relays read the paired relay)."""
+        profiles = {p.url: p for p in cam.profiles or ()}
+        inputs: list[dict[str, object]] = []
+        for relay in (cam.relay, *cam.source_relays.values()):
+            if relay is None or relay.scale_source is not None:
+                continue
+            p = profiles.get(relay.rtsp_url)
+            w, h, fps = (p.width, p.height, p.fps or cam.fps) if p else (cam.width, cam.height, cam.fps)
+            inputs.append({
+                "path": urlsplit(relay.rtsp_url).path or "/",
+                "width": w, "height": h, "fps": fps,
+                "audio": relay.audio_active, "use": "relay",
+            })
+        vad = cam.audio_vad_task is not None and not cam.audio_vad_task.done()
+        local = self._local_flv_relay(cam)
+        if vad and not (local is not None and local.audio_active):
+            # Sound detection opens its own session when the relay carries no audio.
+            inputs.append({"path": urlsplit(cam.stream_url).path or "/", "audio": True, "use": "audio"})
+        return inputs
 
     async def _sync_relays(self, cam: PairedCameraState, *, pairing: bool = False) -> None:
         """Carry each active channel on the relay for its source URL.

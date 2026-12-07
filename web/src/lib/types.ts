@@ -201,6 +201,17 @@ export interface ChannelInfo {
   width?: number
   height?: number
   fps?: number
+  scaled?: boolean
+  audio?: boolean
+}
+
+export interface CameraInput {
+  path?: string
+  width?: number
+  height?: number
+  fps?: number
+  audio?: boolean
+  use?: "relay" | "audio"
 }
 
 export interface PairedCamera {
@@ -212,6 +223,7 @@ export interface PairedCamera {
   relayRunning?: boolean
   bytesSent?: number
   channels?: Record<string, ChannelInfo>
+  inputs?: CameraInput[]
   enabledTypes?: string[]
   licensePlateEnabled?: boolean
   packageEnabled?: boolean

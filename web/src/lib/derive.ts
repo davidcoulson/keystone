@@ -1125,7 +1125,12 @@ export interface CameraView {
   resolution: string
   fps: number
   state: "live" | "partial" | "idle"
-  channels: { name: string; connected: boolean; bytes: number; stream: string; resolution: string; fps: number }[]
+  channels: {
+    name: string; connected: boolean; bytes: number; stream: string; resolution: string; fps: number
+    scaled: boolean; audio: boolean
+  }[]
+  /** Streams opened on the camera; null when the status predates this field. */
+  inputs: { path: string; resolution: string; fps: number; audio: boolean; audioOnly: boolean }[] | null
   bytes: number
   hwaccelLabel: string | null
   detections: { key: DetectionKey; count: number }[]
@@ -1158,10 +1163,24 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
             ? `${num(channelMap[k]?.width)}×${num(channelMap[k]?.height)}`
             : "",
           fps: num(channelMap[k]?.fps),
+          scaled: Boolean(channelMap[k]?.scaled),
+          audio: Boolean(channelMap[k]?.audio),
         }))
       if (!channels.length) {
-        channels.push({ name: "relay", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay", resolution: "", fps: 0 })
+        channels.push({
+          name: "relay", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay",
+          resolution: "", fps: 0, scaled: false, audio: false,
+        })
       }
+      const inputs = Array.isArray(cam.inputs)
+        ? cam.inputs.map((i) => ({
+            path: str(i?.path) || "/",
+            resolution: num(i?.width) && num(i?.height) ? `${num(i?.width)}×${num(i?.height)}` : "",
+            fps: num(i?.fps),
+            audio: Boolean(i?.audio),
+            audioOnly: i?.use === "audio",
+          }))
+        : null
       const live = channels.filter((c) => c.connected).length
       const types = new Set((Array.isArray(cam.enabledTypes) ? cam.enabledTypes : []).map((t) => String(t)))
       const lowered = new Set([...types].map((t) => t.toLowerCase()))
@@ -1195,6 +1214,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         fps: num(cam.fps),
         state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",
         channels,
+        inputs,
         bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
         hwaccelLabel: decodeLabel(cam),
         detections,
