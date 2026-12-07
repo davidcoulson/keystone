@@ -9,6 +9,7 @@ import math
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS
+from .aiport_camera_clock import frame_clock_changed
 from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
 from .brand import USER_AGENT
 from .color import (
@@ -945,6 +946,7 @@ class _Track:
     hits: int = 1
     confirmed: bool = False
     best_conf: float = 0.0
+    needs_fresh_sighting: bool = False  # retain the association until an object is seen in the new segment
     best_wall_ms: int = 0
     best_stream_ms: int = 0
     best_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
@@ -1047,6 +1049,14 @@ class _Track:
 
 
 @dataclass
+class _CameraMotionInterval:
+    start_wall_ms: int
+    start_stream_ms: int
+    inherited_smart_event: bool
+    published_smart: bool
+
+
+@dataclass
 class SmartDetectTracker:
     """Multi-object tracker emitting Protect 7.3.74 EventSmartDetect enter/moving/leave payloads."""
 
@@ -1076,6 +1086,10 @@ class SmartDetectTracker:
     # Hold an event open this long after its objects leave view, for a return that looks the same.
     reentry_ms: int = field(default=0, kw_only=True)
     frame_aspect: float = field(default=16 / 9, kw_only=True)  # frame width / height
+    camera_motion: bool | None = field(default=None, init=False)
+    _camera_interval: _CameraMotionInterval | None = field(default=None, init=False)
+    _last_camera_edge_ms: int | None = field(default=None, init=False)
+    _camera_epoch_floor: tuple[int, int] | None = field(default=None, init=False)
 
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
@@ -1193,20 +1207,133 @@ class SmartDetectTracker:
         )
 
     def _clock_changed(self, wall_ms: int, stream_ms: int, clock_epoch: object | None) -> bool:
-        if self._last_frame_clocks is None:
-            return False
-        previous_wall_ms, previous_stream_ms, previous_epoch = self._last_frame_clocks
-        return (
-            clock_epoch is not previous_epoch
-            or previous_wall_ms - wall_ms > CLOCK_STEP_TOLERANCE_MS
-            or previous_stream_ms - stream_ms > CLOCK_STEP_TOLERANCE_MS
-        )
+        return frame_clock_changed(self._last_frame_clocks, wall_ms, stream_ms, clock_epoch)
 
     def hold_due(self, wall_ms: int, stream_ms: int, clock_epoch: object | None) -> bool:
         """True when a held event needs an update even if inference is skipped."""
         return self._held_until_ms is not None and (
             wall_ms >= self._held_until_ms or self._clock_changed(wall_ms, stream_ms, clock_epoch)
         )
+
+    def _finish_overdue_camera_segment(self, wall_ms: int, stream_ms: int, motion_ms: int) -> dict[str, Any] | None:
+        # The sampler can miss the segment deadline while the alarm and recording continue.
+        if self.camera_motion is not True or not self._event_open or self._last_frame_clocks is None:
+            return None
+        last_wall, last_stream, _ = self._last_frame_clocks
+        deadline = self._event_started_ms + self.max_event_ms
+        if not last_wall < deadline < wall_ms or stream_ms < last_stream:
+            return None
+        end_stream = last_stream + (stream_ms - last_stream) * (deadline - last_wall) // (wall_ms - last_wall)
+        leave = self._finish_event(deadline, end_stream, observed_durations=True)
+        self._reset_tracks_for_new_event(
+            self._live_tracks(), set(), b"", wall_ms=wall_ms, stream_ms=stream_ms, motion_ms=motion_ms,
+        )
+        return leave
+
+    def interrupt_camera_motion(self) -> dict[str, Any] | None:
+        """Release sensor control at a media discontinuity; no motion-only end is known."""
+        interval = self._camera_interval
+        held = self.camera_motion is True and interval is not None and not interval.inherited_smart_event
+        self.camera_motion = None
+        self._camera_interval = None
+        self._last_camera_edge_ms = None
+        if held and self._event_open and self._last_frame_clocks is not None:
+            wall_ms, stream_ms, _ = self._last_frame_clocks
+            return self._finish_event(wall_ms, stream_ms, observed_durations=True)
+        return None
+
+    def set_camera_motion(
+        self, active: bool | None, *, wall_ms: int, stream_ms: int
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Accept a camera alarm edge; None releases control to the ordinary frame tracker.
+
+        Callers serialize this with update() and send the returned messages in order. A camera
+        supplies a binary alarm; the publisher selects the controller-enabled basic motion zones.
+        A healthy camera keeps its level until a clear or loss of the property.
+        """
+        interval = self._camera_interval
+        if active is not None and (
+            wall_ms < 0 or stream_ms < 0
+            or (self._last_camera_edge_ms is not None and wall_ms < self._last_camera_edge_ms)
+            or (self._camera_epoch_floor is not None
+                and (wall_ms < self._camera_epoch_floor[0] or stream_ms < self._camera_epoch_floor[1]))
+        ):
+            return []
+        self._last_camera_edge_ms = None if active is None else wall_ms
+        was_active = self.camera_motion is True
+        if active is True:
+            if interval is not None:
+                return []
+            prior = []
+            if self._held_until_ms is not None:
+                # A timely ON takes over an open visit. A hold that already
+                # reached its deadline belongs to the preceding visit.
+                if wall_ms >= self._held_until_ms:
+                    prior.append(("EventSmartDetect", self._close_event(wall_ms=wall_ms, stream_ms=stream_ms)))
+                self._held_until_ms = None
+            self._camera_interval = _CameraMotionInterval(
+                wall_ms, stream_ms, inherited_smart_event=self._event_open, published_smart=self._event_open
+            )
+            self.camera_motion = True
+            return prior
+
+        timely_clear = self.camera_motion is True and active is False
+        overdue = self._finish_overdue_camera_segment(wall_ms, stream_ms, wall_ms) if timely_clear else None
+        self.camera_motion = active
+        self._camera_interval = None
+        if overdue is not None:
+            return [("EventSmartDetect", overdue)]
+        if not was_active or interval is None:
+            return []
+
+        if self._event_open:
+            # A pre-existing native episode or a lost subscription can continue on live objects.
+            if not timely_clear or interval.inherited_smart_event:
+                if any(
+                    (tr.zones or tr.lines_active or tr.loitering)
+                    and wall_ms - tr.last_seen_ms <= self.leave_grace_ms
+                    for tr in self._live_tracks()
+                ):
+                    return []
+            if self._last_moving_ms > wall_ms or any(
+                tr.last_seen_ms > wall_ms or tr.best_stream_ms > stream_ms
+                for tr in self._event_tracks.values()
+            ):
+                return []  # a delayed edge cannot close a smart event before an observed object
+            # A clear ends this episode even if the detector's leave grace has not run yet.
+            # Retire only its active tracks. Keep stationary baselines and unrelated geometry.
+            retired = self._event_tracks.keys() & self._tracks.keys()
+            leave = self._finish_event(wall_ms, stream_ms, observed_durations=True)
+            for tid in retired:
+                if not self._tracks[tid].stationary:
+                    del self._tracks[tid]
+            return [("EventSmartDetect", leave)]
+
+        if (
+            timely_clear and not interval.published_smart
+            and wall_ms > interval.start_wall_ms and stream_ms >= interval.start_stream_ms
+        ):
+            return [
+                ("EventSmartMotion", self._motion_edge("start", interval.start_wall_ms, interval.start_stream_ms)),
+                ("EventSmartMotion", self._motion_edge("stop", wall_ms, stream_ms)),
+            ]
+        return []
+
+    def _motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
+        return {
+            "deviceID": self.device_id,
+            "eventId": 0,
+            "eventType": "motion",
+            "edgeType": edge,
+            "clockWall": wall_ms,
+            "clockBestWall": wall_ms,
+            "clockStream": stream_ms,
+            "clockMonotonic": stream_ms,
+            "clockBestMonotonic": stream_ms,
+            "clockStreamRate": 1000,
+            "motionHeatmap": "",
+            "motionSnapshot": "",
+        }
 
     def has_active_person(self) -> bool:
         """True while any non-stationary person track is active."""
@@ -1688,16 +1815,25 @@ class SmartDetectTracker:
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         faces: Sequence[DetectedFace] | None = None,
+        camera_source: bool | None = None,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
 
         ``faces`` (optional) are native Protect face observations for this same frame; each is
         linked to the person track containing it and reported as an ``objectType: "face"`` track.
+        The analyzer supplies ``camera_source`` because an alarm-controlled stream can temporarily
+        have an unknown alarm level after its recording clock resets.
         """
         events: list[dict[str, Any]] = []
+        if camera_source is None:
+            camera_source = self.camera_motion is not None
         previous_wall_ms, previous_stream_ms, _ = self._last_frame_clocks or (wall_ms, stream_ms, clock_epoch)
         if self._clock_changed(wall_ms, stream_ms, clock_epoch):
             # Finish the old event in its own clock domain before tracking this frame.
+            interrupted = self.interrupt_camera_motion()
+            if interrupted is not None:
+                events.append(interrupted)
+            self._camera_epoch_floor = (wall_ms, stream_ms)
             if self._event_open:
                 events.append(self._close_event(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
             else:
@@ -1709,9 +1845,16 @@ class SmartDetectTracker:
             clock_offset_ms = wall_ms - previous_wall_ms - elapsed_ms
             for track in self._tracks.values():
                 track.rebase_after_clock_change(wall_ms, clock_offset_ms, motion_ms=frame_timeline_ms)
+                if camera_source:
+                    track.needs_fresh_sighting = True
         else:
             wall_ms = max(wall_ms, previous_wall_ms)
             stream_ms = max(stream_ms, previous_stream_ms)
+            overdue = self._finish_overdue_camera_segment(
+                wall_ms, stream_ms, wall_ms if frame_timeline_ms is None else frame_timeline_ms,
+            )
+            if overdue is not None:
+                events.append(overdue)
         self._last_frame_clocks = wall_ms, stream_ms, clock_epoch
         self._last_frame_timeline_ms = frame_timeline_ms
         motion_ms = frame_timeline_ms if frame_timeline_ms is not None else wall_ms
@@ -1720,6 +1863,7 @@ class SmartDetectTracker:
             # A new sighting at or after the deadline belongs to the next event.
             events.append(self._close_event(wall_ms=wall_ms, stream_ms=stream_ms))
 
+        was_camera_motion = self.camera_motion is True
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
             zids = self._matching_zones(d)
@@ -1735,11 +1879,27 @@ class SmartDetectTracker:
 
             if best_tid is not None:
                 tr = self._tracks[best_tid]
-                if not tr.stationary:
-                    if tr.motion is None:  # just reattached: its old velocity is stale
-                        tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
+                if tr.needs_fresh_sighting:
+                    tr.needs_fresh_sighting = False
+                    if tr.confirmed and not tr.stationary:
+                        tr.first_seen_ms, tr.first_motion_ms = wall_ms, motion_ms
+                        tr.first_box_norm = det.box_norm
+                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
+                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                waking = False
+                if tr.stationary:
+                    if iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift:
+                        tr.wake_hits += 1
+                        waking = tr.wake_hits >= 2 or iou_anchor < 0.45 or shift_anchor >= 0.12
                     else:
-                        tr.motion.correct(det.box_norm, motion_ms)
+                        tr.wake_hits = 0
+                    if waking and was_camera_motion and self._event_tracks.get(best_tid) is tr:
+                        # Freeze the old fragment at its last actual sighting, just before rekeying.
+                        self._event_tracks[best_tid] = deepcopy(tr)
+                elif tr.motion is None:  # just reattached: its old velocity is stale
+                    tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
+                else:
+                    tr.motion.correct(det.box_norm, motion_ms)
                 tr.box_norm = det.box_norm
                 tr.box_1000 = det.box_1000
                 tr.confidence = det.confidence
@@ -1755,42 +1915,35 @@ class SmartDetectTracker:
                 if det.plate is not None:
                     self.set_plate(best_tid, det.plate.text, det.plate.confidence, det.plate.candidates)
 
-                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
-                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
                 if tr.stationary:
-                    if iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift:
-                        tr.wake_hits += 1
-                        big_move = iou_anchor < 0.45 or shift_anchor >= 0.12
-                        if tr.wake_hits >= 2 or big_move:
-                            # Stationary object started moving -> promote to fresh active track
-                            del self._tracks[best_tid]
-                            new_tid = self._next_id
-                            self._next_id += 1
-                            tr.tracker_id = new_tid
-                            tr.stationary = False
-                            tr.wake_hits = 0
-                            tr.confirmed = True
-                            tr.first_seen_ms = wall_ms
-                            tr.first_box_norm = det.box_norm
-                            tr.first_motion_ms = motion_ms
-                            tr.last_moved_ms = wall_ms
-                            tr.has_moved = False
-                            tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
-                            tr.anchor_box_norm = det.box_norm
-                            tr.best_conf = det.confidence
-                            tr.best_wall_ms = wall_ms
-                            tr.best_stream_ms = stream_ms
-                            tr.best_box_norm = det.box_norm
-                            tr.best_box_1000 = det.box_1000
-                            tr.best_frame_bytes = frame_bytes
-                            tr.reset_geometry()
-                            tr.reset_face()
-                            self._observe_geometry(tr, wall_ms)
-                            self._tracks[new_tid] = tr
-                            matched_tids.add(new_tid)
-                            continue
-                    else:
+                    if waking:
+                        # Stationary object started moving -> promote to fresh active track
+                        del self._tracks[best_tid]
+                        new_tid = self._next_id
+                        self._next_id += 1
+                        tr.tracker_id = new_tid
+                        tr.stationary = False
                         tr.wake_hits = 0
+                        tr.confirmed = True
+                        tr.first_seen_ms = wall_ms
+                        tr.first_box_norm = det.box_norm
+                        tr.first_motion_ms = motion_ms
+                        tr.last_moved_ms = wall_ms
+                        tr.has_moved = False
+                        tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
+                        tr.anchor_box_norm = det.box_norm
+                        tr.best_conf = det.confidence
+                        tr.best_wall_ms = wall_ms
+                        tr.best_stream_ms = stream_ms
+                        tr.best_box_norm = det.box_norm
+                        tr.best_box_1000 = det.box_1000
+                        tr.best_frame_bytes = frame_bytes
+                        tr.reset_geometry()
+                        tr.reset_face()
+                        self._observe_geometry(tr, wall_ms)
+                        self._tracks[new_tid] = tr
+                        matched_tids.add(new_tid)
+                        continue
                     matched_tids.add(best_tid)
                     continue
 
@@ -1951,48 +2104,70 @@ class SmartDetectTracker:
 
         # Tracks outside every smart zone only drive events while crossing a line or loitering
         confirmed_active = [
-            tr for tr in self._live_tracks() if tr.zones or tr.lines_active or tr.loitering
+            tr for tr in self._live_tracks()
+            if not tr.needs_fresh_sighting and (tr.zones or tr.lines_active or tr.loitering)
         ]
         for tr in confirmed_active:
             self._event_tracks[tr.tracker_id] = tr
 
-        if self._event_open and not confirmed_active and self._hold_for_return(wall_ms):
+        if self._event_open and self.camera_motion is not True and not confirmed_active and self._hold_for_return(wall_ms):
             return events
         # Force-close very long events so Protect + AI Key caption them promptly
-        if self._event_open and (wall_ms - self._event_started_ms >= self.max_event_ms or not confirmed_active):
-            events.append(self._close_event(wall_ms=wall_ms, stream_ms=stream_ms))
-            for tr in self._tracks.values():
-                # Per-event descriptor history restarts; ongoing loitering carries into the next event
-                tr.lines_crossed.clear()
-                tr.loiter_hit = set(tr.loitering)
+        if self._event_open and (
+            wall_ms - self._event_started_ms >= self.max_event_ms
+            or (not confirmed_active and self.camera_motion is not True)
+        ):
+            events.append(self._finish_event(wall_ms, stream_ms, observed_durations=was_camera_motion))
             # Leave closed every line; zone-less survivors only continue if still loitering
-            confirmed_active = [tr for tr in confirmed_active if tr.zones or tr.loitering]
-            if not confirmed_active:
+            survivors = [tr for tr in confirmed_active if tr.zones or tr.loitering]
+            if not survivors:
                 return events
             # Reset best-snapshot state on surviving tracks so the new event never reuses old snapshots
             self._reset_tracks_for_new_event(
-                confirmed_active, matched_tids, frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms, motion_ms=motion_ms,
+                survivors, matched_tids, frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms, motion_ms=motion_ms,
             )
+            confirmed_active = [tr for tr in survivors if not tr.needs_fresh_sighting]
             for tr in confirmed_active:
                 self._event_tracks[tr.tracker_id] = tr
 
         if confirmed_active and not self._event_open:
             self._event_open = True
-            self._event_started_ms = wall_ms
-            events.append(self._build_payload("enter", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms))
-        elif confirmed_active and (
-            urgent
-            or wall_ms - self._last_moving_ms >= self.moving_interval_ms
-            or any(
+            enter = self._build_payload("enter", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms)
+            interval = self._camera_interval
+            if self.camera_motion is True and interval is not None:
+                # A line crossing/loiter trigger also uses this packet's clock. Keep its real time.
+                if (
+                    not interval.published_smart and not enter["linesStatus"] and not enter["loiterZonesStatus"]
+                    and 0 <= wall_ms - interval.start_wall_ms < self.max_event_ms and interval.start_stream_ms <= stream_ms
+                ):
+                    enter["clockWall"] = interval.start_wall_ms
+                    enter["clockStream"] = interval.start_stream_ms
+                interval.published_smart = True
+                interval.inherited_smart_event = False
+            self._event_started_ms = enter["clockWall"]
+            events.append(enter)
+        elif self._event_open:
+            moving = confirmed_active
+            if self.camera_motion is True:
+                moving = [tr for tr in moving if tr.tracker_id in matched_tids]
+            if urgent or (moving and wall_ms - self._last_moving_ms >= self.moving_interval_ms) or any(
                 self._published_boxes.get(tr.tracker_id, tr.box_1000) != tr.box_1000
                 or self._published_boxes.get(tr.face_tracker_id, tr.face_box_1000) != tr.face_box_1000
-                for tr in confirmed_active
-                if tr.tracker_id in matched_tids
-            )
-        ):
-            events.append(self._build_payload("moving", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms))
+                for tr in moving if tr.tracker_id in matched_tids
+            ):
+                events.append(self._build_payload("moving", moving, wall_ms=wall_ms, stream_ms=stream_ms))
 
         return events
+
+    def _finish_event(
+        self, wall_ms: int, stream_ms: int, *, observed_durations: bool
+    ) -> dict[str, Any]:
+        leave = self._close_event(wall_ms=wall_ms, stream_ms=stream_ms, observed_durations=observed_durations)
+        for tr in self._tracks.values():
+            # Per-event descriptor history restarts; an ongoing loiter can continue in the next event.
+            tr.lines_crossed.clear()
+            tr.loiter_hit = set(tr.loitering)
+        return leave
 
     def _descriptor(self, tr: _Track, wall_ms: int, *, use_best: bool = False) -> dict[str, Any]:
         conf_val = tr.best_conf if (use_best and tr.best_conf > 0) else tr.confidence
@@ -2068,7 +2243,9 @@ class SmartDetectTracker:
             "zones": self._desc_zones(tr),
         }
 
-    def _descriptors(self, tracks: list[_Track], wall_ms: int, *, use_best: bool = False) -> list[dict[str, Any]]:
+    def _descriptors(
+        self, tracks: list[_Track], wall_ms: int, *, use_best: bool = False, observed_durations: bool = False
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         # Several tracks commonly share the same best JPEG. Decode it once per payload
         # and cache only the small classification result between events.
@@ -2084,8 +2261,8 @@ class SmartDetectTracker:
                 if rgb is not None:
                     classify = classify_vehicle_color if tr.object_type == "vehicle" else classify_person_color
                     tr.color = classify(rgb, tr.best_box_norm)
-            out.append(self._descriptor(tr, wall_ms, use_best=use_best))
-            face_desc = self._face_descriptor(tr, wall_ms, use_best=use_best)
+            out.append(self._descriptor(tr, tr.last_seen_ms if observed_durations else wall_ms, use_best=use_best))
+            face_desc = self._face_descriptor(tr, tr.face_seen_ms if observed_durations else wall_ms, use_best=use_best)
             if face_desc is not None:
                 out.append(face_desc)
         return out
@@ -2121,7 +2298,7 @@ class SmartDetectTracker:
             "clockStreamRate": 1000,
             "edgeType": edge_type,
             "descriptors": descriptors,
-            "zonesStatus": self._zones_status(tracks, edge_type),
+            "zonesStatus": self._zones_status(tracks, edge_type) if tracks else {},
             "linesStatus": self._lines_status(final=False),
             "loiterZonesStatus": self._loiter_zones_status(final=False),
             "intelligenceZonesStatus": None,
@@ -2221,21 +2398,27 @@ class SmartDetectTracker:
                 tr.best_box_1000 = tr.box_1000
                 tr.best_frame_bytes = frame_bytes
             else:
+                if self.camera_motion is True:
+                    tr.needs_fresh_sighting = True
                 tr.best_conf = 0.0
                 tr.best_wall_ms = wall_ms
                 tr.best_stream_ms = stream_ms
                 tr.best_frame_bytes = b""
 
-    def _close_event(self, *, wall_ms: int, stream_ms: int) -> dict[str, Any]:
+    def _close_event(
+        self, *, wall_ms: int, stream_ms: int, observed_durations: bool = False
+    ) -> dict[str, Any]:
         """Build the leave payload and reset per-event open/hold state."""
-        payload = self._build_leave_payload(wall_ms=wall_ms, stream_ms=stream_ms)
+        payload = self._build_leave_payload(wall_ms=wall_ms, stream_ms=stream_ms, observed_durations=observed_durations)
         self._event_open = False
         self._held_until_ms = None
         self._event_tracks.clear()
         self._published_boxes.clear()
         return payload
 
-    def _build_leave_payload(self, *, wall_ms: int, stream_ms: int) -> dict[str, Any]:
+    def _build_leave_payload(
+        self, *, wall_ms: int, stream_ms: int, observed_durations: bool = False
+    ) -> dict[str, Any]:
         snaps: list[dict[str, Any]] = []
         attr_map: dict[str, dict[str, Any]] = {}
         full_fov_name = ""
@@ -2250,7 +2433,7 @@ class SmartDetectTracker:
                 -t.best_conf,
             ),
         )[:4]
-        descriptors = self._descriptors(ranked, wall_ms, use_best=True)
+        descriptors = self._descriptors(ranked, wall_ms, use_best=True, observed_durations=observed_durations)
         for tr in ranked:
             if not tr.best_frame_bytes:
                 continue

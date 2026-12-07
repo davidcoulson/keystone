@@ -20,6 +20,17 @@ MAX_PENDING_FRAMES = 64
 CLOCK_STEP_TOLERANCE_MS = 1000
 
 
+def frame_clock_changed(
+    previous: tuple[int, int, object | None] | None, wall_ms: int, stream_ms: int, epoch: object | None,
+) -> bool:
+    """Whether a frame can no longer be compared with the preceding frame's timestamps."""
+    return previous is not None and (
+        epoch is not previous[2]
+        or previous[0] - wall_ms > CLOCK_STEP_TOLERANCE_MS
+        or previous[1] - stream_ms > CLOCK_STEP_TOLERANCE_MS
+    )
+
+
 class CameraClock:
     """Estimate a monotonic-clock origin from a stream-copy output."""
 

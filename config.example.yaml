@@ -38,6 +38,8 @@ aiport:
   detector_threads: 2
   detect_fps: 1.0
   # camera_clock: ALL                # Experimental: ALL or one camera device ID
+  camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
+  # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)

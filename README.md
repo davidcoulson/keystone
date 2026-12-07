@@ -358,6 +358,31 @@ Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi 
 
 Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096×1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
 
+**Camera motion events.** Frame-based detection is the default. To use a paired ONVIF camera's own start and end signals, set `aiport.camera_motion_events: auto` and restart Keystone. Automatic discovery verifies the paired MAC and a single video input before subscribing. Keystone switches to the alarm on its first **active** notification. Cameras that only report idle keep normal frame-based detection.
+
+After a clear, Keystone finishes outstanding events and package follow-up scans, then parks the JPEG decoder. The recording relay stays connected. A new alarm wakes analysis at `aiport.detect_fps`. While a subscribed alarm is quiet, Keystone checks a frame about once a minute and follows any object it starts tracking. Short activity between these checks still needs a timely alarm.
+
+The relay buffers four seconds of compressed H.264 and the preceding keyframe, capped at 4 MiB per selected camera. If a cloud bridge delivers an alarm after those frames have been evicted, a brief passage can be missed. Idle snapshot requests can use a recent recording keyframe. The experimental RTCP camera clock uses continuous sampling from the shared reader.
+
+One camera motion interval can group several classified objects and their snapshots into a single smart event. With no classified object, Keystone can deliver ordinary motion if Protect enables a full-frame motion zone. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Ordinary events also honor its minimum trigger duration and confirmation delays.
+
+Camera discovery uses directed and link-local WS-Discovery probes. Keystone matches the paired MAC against an advertised scope or a readable network interface on the paired RTSP host. A verified camera can challenge for HTTP Digest or WS-Security using the paired stream login. Protect's UniFi restream tokens stay on the video path. Keystone remembers a proven alarm across restarts. After reconnecting or losing the motion property, it uses frame motion at the configured sample rate until the current subscription reports an active or idle level. It also uses frames during discovery and when credentials are unavailable. The status API exposes `motionSource`, `motionSubscription` and `detectorFrames` for each camera.
+
+To forget one camera's saved choice, unpair it from the AI Port in Protect. Pair it again to verify its alarm afresh. To clear all saved choices and use frame motion throughout, set `aiport.camera_motion_events: "off"` (or `false`) and restart Keystone.
+
+Some cameras omit the optional MAC scope and require authentication to read their network interfaces. Automatic discovery falls back to frame motion when it cannot verify the device and one video input. The trusted Events address below supports explicitly mapped sources. On a multi-input encoder, set the source token for the paired input. Keystone prefers the camera-wide motion alarm and releases control if separate inputs or rules report independent states on the selected topic.
+
+```yaml
+aiport:
+  camera_motion_events: auto
+  onvif_motion_sources:
+    "00:00:5e:00:53:01":
+      events_url: "https://192.0.2.10/onvif/events"
+      # username: motion-reader
+      # password_env: CAMERA_ONVIF_PASSWORD
+      # source_token: VideoSource_1
+```
+
 **Nest and other cloud cameras:** Protect only adds third-party cameras that speak ONVIF. Use [Scrypted](https://scrypted.app) (with its Google Device Access and ONVIF plugins) to expose each Nest camera to Protect as an ONVIF camera, then pair it with Keystone's AI Port like any other third-party camera. UniFi and ONVIF cameras don't need Scrypted.
 
 <details>

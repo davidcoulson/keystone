@@ -11,6 +11,7 @@ import re
 import ssl
 import struct
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import BinaryIO
@@ -318,6 +319,100 @@ DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transien
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
 
 
+@dataclass(frozen=True, slots=True)
+class VideoPacket:
+    number: int
+    mono_ms: int
+    stream_ms: int
+    wire: bytes  # shares the recording relay's extended FLV tag
+
+    @property
+    def composition_ms(self) -> int:
+        return int.from_bytes(self.wire[13:16], "big", signed=True)
+
+
+class MotionVideoBuffer:
+    """Keep recent complete AVC groups for analysis, without blocking recording."""
+
+    def __init__(self) -> None:
+        self._packets: deque[VideoPacket] = deque()
+        self._keys: deque[VideoPacket] = deque()
+        self._bytes = self._number = 0
+        self._config = b""
+        self._arrived = asyncio.Event()
+        self.motion_changed = asyncio.Event()
+        self.epoch = object()
+        self.reset_mono_ms: int | None = None
+        self.enabled = False
+
+    def reset(self, mono_ms: int | None = None) -> None:
+        self.reset_mono_ms = mono_ms if mono_ms is not None else (
+            self._packets[-1].mono_ms if self._packets else int(time.monotonic() * 1000)
+        )
+        self._packets.clear()
+        self._keys.clear()
+        self._bytes = 0
+        self._config = b""
+        self.epoch = object()
+        self._arrived.set()
+        self.motion_changed.set()
+
+    def append(self, config: bytes, wire: bytes, keyframe: bool, stream_ms: int, mono_ms: int) -> None:
+        if self._packets:
+            last = self._packets[-1]
+            if config != self._config or abs((stream_ms - last.stream_ms) - (mono_ms - last.mono_ms)) > 5000:
+                # Never feed an fps filter across a recording clock jump or codec change.
+                self.reset(mono_ms)
+        if not (keyframe or self._keys):
+            return
+        self._config = config
+        packet = VideoPacket(self._number, mono_ms, stream_ms, wire)
+        self._number += 1
+        self._packets.append(packet)
+        self._bytes += len(wire)
+        if keyframe:
+            self._keys.append(packet)
+        # Retain the keyframe preceding the last four seconds, subject to a hard byte limit.
+        while self._keys and (self._bytes > MAX_GOP_CACHE_BYTES or
+                              (len(self._keys) > 1 and self._keys[1].mono_ms <= mono_ms - 4000)):
+            self._keys.popleft()
+            next_key = self._keys[0].number if self._keys else self._number
+            while self._packets and self._packets[0].number < next_key:
+                self._bytes -= len(self._packets.popleft().wire)
+        self._arrived.set()
+
+    def keyframe(self, mono_ms: int) -> VideoPacket | None:
+        return next((p for p in reversed(self._keys) if p.mono_ms <= mono_ms),
+                    self._keys[0] if self._keys else None)
+
+    def stream_time(self, mono_ms: int) -> int:
+        if not self._packets:
+            return 0  # The first timestamp on the new recording is still unknown.
+        last = self._packets[-1]
+        return max(0, last.stream_ms + mono_ms - last.mono_ms)
+
+    async def write_to(self, writer: asyncio.StreamWriter, first: VideoPacket) -> None:
+        """A slow/detached decoder ends at a gap; it never holds up a recording sink."""
+        epoch, number = self.epoch, first.number
+        try:
+            writer.write(_local_header(_FLV_VIDEO) + build_flv_tag(_FLV_VIDEO, self._config, 0, extended=False))
+            while self.epoch is epoch:
+                if number == self._number:
+                    self._arrived.clear()
+                    await self._arrived.wait()
+                    continue
+                if not self._packets or number < self._packets[0].number:
+                    break
+                packet = self._packets[number - self._packets[0].number]
+                writer.write(memoryview(packet.wire)[:-_EXTENDED_TRAILER.size])
+                await writer.drain()
+                number += 1
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            writer.close()
+
+
 def _rewrite_metadata_stream_name(data: bytes, stream_name: str) -> bytes:
     """Ensure onMetaData carries exact camelCase 'streamName' set to ``stream_name``."""
     encoded = stream_name.encode("utf-8")
@@ -528,6 +623,7 @@ class FlvStreamRelay:
         self.bytes_sent = 0
         self.restarts = 0
         self.last_error: str | None = None
+        self.motion_video: MotionVideoBuffer | None = None
 
     def _refresh_primary_attrs(self) -> None:
         sink = self._sinks.get("video1") or next(iter(self._sinks.values()), None)
@@ -1380,6 +1476,9 @@ class FlvStreamRelay:
                 )
                 std_wire = tag_hdr + body_and_prev
                 raw_wire = std_wire + build_extended_trailer(ts_ms)
+                if (self.motion_video is not None and self.motion_video.enabled and self._avc_sequence
+                        and tag_type == _FLV_VIDEO and data[1:2] == b"\x01"):
+                    self.motion_video.append(self._avc_sequence, raw_wire, is_keyframe, ts_ms, int(now_mono * 1000))
                 wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
@@ -1459,6 +1558,8 @@ class FlvStreamRelay:
             if feeder is not None:
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await asyncio.wait_for(feeder, timeout=1.0)
+            if self.motion_video is not None:
+                self.motion_video.reset(int(time.monotonic() * 1000))
             await terminate_process(proc)
             self._proc = None
             if self._stopped:
