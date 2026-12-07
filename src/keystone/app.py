@@ -67,7 +67,9 @@ class KeystoneRuntime:
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
         self.vocab = RamTagVocabulary()
         self.vision: VisionClient | None = (
-            vision if vision is not None else (VisionClient(self.config.vision) if ai_key else None)
+            vision
+            if vision is not None
+            else (VisionClient(self.config.vision, acceleration=self.config.acceleration) if ai_key else None)
         )
         accel = self.config.acceleration
         # Before any model loads: may put every model on the CPU after repeated GPU losses.
@@ -113,6 +115,7 @@ class KeystoneRuntime:
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
+        self._vision_prepare_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
 
@@ -148,7 +151,7 @@ class KeystoneRuntime:
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
-        vision_auth_error = getattr(self.vision, "auth_error", None) if ai_key else None
+        vision_local = getattr(self.vision, "local", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
@@ -191,11 +194,12 @@ class KeystoneRuntime:
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
                 "model": self.config.vision.model if ai_key else "",
-                "baseUrl": self.config.vision.base_url if ai_key else "",
+                "baseUrl": self.config.vision.base_url if ai_key and vision_local is None else "",
                 "frameLayout": self.config.vision.frame_layout,
                 "maxFrames": self.config.vision.max_frames,
-                "ready": ai_key and getattr(self.vision, "enabled", False) and not vision_auth_error,
-                "lastError": vision_auth_error,
+                "ready": ai_key and getattr(self.vision, "ready", False),
+                "lastError": getattr(self.vision, "last_error", None) if ai_key else None,
+                **({"local": vision_local.status()} if vision_local is not None else {}),
                 **(
                     {"protectAiSummary": protect_ai["aiSummary"]}
                     if ai_key and "aiSummary" in protect_ai
@@ -250,6 +254,9 @@ class KeystoneRuntime:
             active["lprOcr"] = str(getattr(self.lpr, "ocr_provider", "unloaded"))
         if self.enhancer is not None:
             active["faceEnhancer"] = str(getattr(self.enhancer, "active_provider", "unloaded"))
+        vision_local = getattr(self.vision, "local", None)
+        if vision_local is not None:
+            active["visionCaptioner"] = vision_local.active_provider
         if self.stt is not None:
             enc_prov = getattr(self.stt, "encoder_provider", None)
             dec_prov = getattr(self.stt, "decoder_provider", None)
@@ -430,6 +437,11 @@ class KeystoneRuntime:
                 await self.lpr.prepare()
             except Exception as exc:
                 LOG.error("License plate recognition not ready: %s", exc)
+
+        # Built-in caption model: a first download takes minutes, so it loads in the background.
+        # Captions wait for it; everything else starts now. Errors show in the vision status.
+        if self.vision is not None and getattr(self.vision, "local", None) is not None:
+            self._vision_prepare_task = asyncio.create_task(self.vision.prepare())
 
         if ai_key:
             assert self.store is not None
@@ -660,6 +672,14 @@ class KeystoneRuntime:
             camera_names_task.cancel()
             await join_cancelled_task(camera_names_task)
             self._camera_names_task = None
+        vision_prepare_task = getattr(self, "_vision_prepare_task", None)
+        if vision_prepare_task is not None:
+            # Cancelling the task can't stop its worker thread; signal the load first so it stops
+            # at its next stage instead of compiling on and publishing a model after close().
+            self.vision.begin_shutdown()
+            vision_prepare_task.cancel()
+            await join_cancelled_task(vision_prepare_task)
+            self._vision_prepare_task = None
         if self.aiport is not None:
             aiport_cleanup_ok = await self.aiport.stop()
             if aiport_cleanup_ok:

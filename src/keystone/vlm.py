@@ -9,14 +9,17 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
-from .config import VisionConfig
+from .config import AccelerationConfig, VisionConfig
+
+if TYPE_CHECKING:
+    from .vlm_openvino import OpenVinoCaptioner
 
 LOG = logging.getLogger(__name__)
 
@@ -490,10 +493,15 @@ class CameraNotAllowedError(RuntimeError):
 
 
 class VisionClient:
-    """Async VLM client supporting Ollama, OpenAI-compatible, and Anthropic APIs."""
+    """Async VLM client: Ollama, OpenAI-compatible and Anthropic APIs, or a built-in OpenVINO model."""
 
-    def __init__(self, config: VisionConfig) -> None:
+    def __init__(self, config: VisionConfig, *, acceleration: AccelerationConfig | None = None) -> None:
         self.config = config
+        self.local: OpenVinoCaptioner | None = None
+        if self.enabled and config.provider.lower() == "openvino":
+            from .vlm_openvino import OpenVinoCaptioner
+
+            self.local = OpenVinoCaptioner(config, acceleration)
         self.auth_error: str | None = None
         self._api_key = ""
         if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
@@ -523,6 +531,26 @@ class VisionClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        if self.local is not None:
+            self.local.close()
+
+    def begin_shutdown(self) -> None:
+        """Tell a built-in model load in its worker thread to stop at its next stage."""
+        if self.local is not None:
+            self.local.begin_shutdown()
+
+    async def prepare(self) -> None:
+        """Download and load the built-in model ahead of the first caption (no-op for remote providers)."""
+        if self.local is not None:
+            await self.local.prepare()
+
+    @property
+    def ready(self) -> bool:
+        return self.enabled and not self.auth_error and (self.local is None or self.local.state == "ready")
+
+    @property
+    def last_error(self) -> str | None:
+        return self.auth_error or (self.local.last_error if self.local is not None else None)
 
     async def describe(
         self,
@@ -634,7 +662,6 @@ class VisionClient:
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
                     "and attribute values in lowercase English."
                 )
-        b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"
@@ -654,6 +681,7 @@ class VisionClient:
             )
 
         provider = self.config.provider.lower()
+        b64_images = [] if self.local is not None else [base64.b64encode(img).decode("ascii") for img in prepared]
         if provider == "ollama":
             raw_text = await self._call_ollama(
                 system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
@@ -665,6 +693,10 @@ class VisionClient:
         elif provider == "anthropic":
             raw_text = await self._call_anthropic(
                 system_prompt, user_prompt, b64_images, max_tokens=max_tokens
+            )
+        elif self.local is not None:
+            raw_text = await self.local.generate(
+                system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
             )
         else:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")

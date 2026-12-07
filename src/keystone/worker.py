@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 import aiohttp
 from PIL import Image, ImageColor
 
-from .config import Config, normalize_camera_id
+from .config import PROTECT_RETRO_BUDGET_PER_PROCESSOR, Config, normalize_camera_id
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
@@ -1514,8 +1514,12 @@ class WorkerService:
         # live slot, and workers only drain the retroactive queue while the live queue is empty.
         self._queue = _LiveJobQueue(maxsize=config.max_queue_size)
         self._active_captions = 0
+        self._retro_target_queued = max(1, int(config.embeddings.retroactive_max_queued))
+        # Always reserve at least one full Protect idle batch (50) so configs that keep
+        # retroactive_max_queued < 50 never reject Protect's first burst after reporting
+        # idle UI_TASK_NUM=0; steady-state pacing still targets self._retro_target_queued.
         self._retro_queue: asyncio.Queue[_QueuedJob] = asyncio.Queue(
-            maxsize=max(1, int(config.embeddings.retroactive_max_queued))
+            maxsize=max(self._retro_target_queued, PROTECT_RETRO_BUDGET_PER_PROCESSOR)
         )
         self._work_ready = asyncio.Event()
         self._live_queue_empty = asyncio.Event()
@@ -2967,7 +2971,7 @@ class WorkerService:
             "liveActive": self.live_active,
             "retroactiveQueued": retro_queued,
             "retroactiveActive": self.retro_active,
-            "retroactiveCapacity": self._retro_queue.maxsize,
+            "retroactiveCapacity": self._retro_target_queued,
             "retroactiveCompleted": self.retro_completed,
             "retroactiveFailed": self.retro_failed,
             "retroactiveImagesIndexed": self.retro_images_indexed,

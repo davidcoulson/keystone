@@ -31,7 +31,12 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import Config, generate_unicast_mac, normalize_mac
+from .config import (
+    PROTECT_RETRO_BUDGET_PER_PROCESSOR,
+    Config,
+    generate_unicast_mac,
+    normalize_mac,
+)
 from .homebrew import resolve_tool
 from .macos_metrics import memory_percent
 from .tls import PinnedTCPConnector
@@ -63,20 +68,17 @@ _PROTECT_AI_SETTING_KEYS: tuple[tuple[str, str], ...] = (
     ("enableFaceEnhance", "faceEnhance"),
 )
 
-# Protect 7.3.74 runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
-# UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
-PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
 _WS_HANDSHAKE_TIMEOUT_S = 15.0
 
 
 def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) -> dict[str, int]:
     """Answer getTaskQueueInfo from WorkerService.status() counters.
 
-    UI_AUTO_RAM is the true backlog (queued + running). UI_TASK_NUM is what Protect subtracts
-    from its retroactive budget, so with retroactive processing on it is raised until
-    ``50 - UI_TASK_NUM`` equals the free retroactive slots: Protect's next batch then fits in
-    the retroactive queue exactly instead of being rejected. While live jobs are waiting it
-    reports the full budget, so Protect pauses the backfill (10s re-poll) until they drain.
+    UI_AUTO_RAM reports queued and running RAM jobs. Protect uses UI_TASK_NUM for both live
+    routing and retroactive batch sizing. It reports the true backlog before backfill starts,
+    so an idle processor remains eligible for live jobs regardless of its retroactive capacity.
+    With retroactive work queued or active, cap the next batch to the free retroactive slots.
+    While live jobs wait in the queue, exhaust the retroactive budget so Protect pauses backfill.
     """
     backlog = int(counts.get("queued", 0)) + int(counts.get("active", 0))
     enhance = min(backlog, max(0, int(counts.get("enhance", 0))))
@@ -84,10 +86,12 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
     ram = max(0, backlog - enhance - stt)
     task_num = backlog
     if retroactive_enabled and "retroactiveCapacity" in counts:
-        free = max(0, int(counts["retroactiveCapacity"]) - int(counts.get("retroactiveQueued", 0)))
+        retro_queued = int(counts.get("retroactiveQueued", 0))
         if int(counts.get("liveQueued", 0)) > 0:
-            free = 0
-        task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR - free)
+            task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR)
+        elif retro_queued > 0 or int(counts.get("retroactiveActive", 0)) > 0:
+            free = max(0, int(counts["retroactiveCapacity"]) - retro_queued)
+            task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR - free)
     out = dict.fromkeys(_QUEUE_FIELDS, 0)
     out["UI_AUTO_RAM"] = ram
     out["UI_AUTO_FACE_ENHANCE"] = enhance

@@ -24,7 +24,7 @@ VISION_URL = "http://192.0.2.50:11434"
 POSTGRES_SETUP = ROOT / "docker/init-protect-db.sql"
 TEST_PG_PASSWORD = "test-only !@:/% password"
 UNRAID_PROVIDER_OPTIONS = {
-    "KEYSTONE_VISION_PROVIDER": ("ollama", "openai-compatible", "openai", "anthropic", "disabled"),
+    "KEYSTONE_VISION_PROVIDER": ("ollama", "openai-compatible", "openai", "anthropic", "openvino", "disabled"),
     "KEYSTONE_ACCEL_PROVIDER": ("auto", "cpu", "openvino", "cuda", "migraphx"),
     "KEYSTONE_ACCEL_FFMPEG_HWACCEL": ("auto", "vaapi", "none"),
 }
