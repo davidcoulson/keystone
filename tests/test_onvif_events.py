@@ -120,11 +120,17 @@ def test_motion_is_an_advertised_exact_topic_and_source():
 @pytest.mark.parametrize("raw", [
     "", "rtsp://192.0.2.40/stream", "http://fixture:secret@192.0.2.40/events",
     "http://@192.0.2.40/service", "http://192.0.2.40:99999/events", "http://192.0.2.40:0/events", "//192.0.2.41/service",
-    "https://192.0.2.40:443/other", "http://192.0.2.40:8000/other", "http://192.0.2.40/path#fragment",
+    "https://192.0.2.40:443/other", "http://192.0.2.41/other", "http://192.0.2.40/path#fragment",
 ])
 def test_subscription_address_stays_on_configured_origin(raw):
     with pytest.raises(ev._ProtocolError, match="endpoint"):
         ev.onvif_endpoint_url(raw, ev.onvif_endpoint_url("http://192.0.2.40/events"))
+
+
+def test_subscription_address_may_use_another_port_on_the_same_host():
+    # Tapo answers CreatePullPointSubscription with a per-subscription port.
+    base = ev.onvif_endpoint_url("http://192.0.2.40:2020/onvif/service")
+    assert ev.onvif_endpoint_url("http://192.0.2.40:1024/event-1024_1024", base).port == 1024
 
 
 @pytest.mark.parametrize("raw", ["/events", "http://192.0.2.40:0/events", "https://user:private@camera.example/events"])
@@ -369,7 +375,8 @@ async def test_unavailable_device_never_sends_a_motion_event_or_follows_a_referr
             return _soap(_PROPERTIES)
         rejected.set()
         if case == "referral":
-            return _soap(_subscription(str(other.make_url("/untrusted"))))
+            # Another port on the same host is the same device; a different host is a referral.
+            return _soap(_subscription(str(other.make_url("/untrusted").with_host("localhost"))))
         if case == "redirect":
             return web.Response(status=307, headers={"Location": str(other.make_url("/untrusted"))})
         if case == "auth":

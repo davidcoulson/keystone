@@ -212,8 +212,9 @@ def onvif_endpoint_url(value: str, base: URL | None = None) -> URL:
         url = base.join(url) if base is not None else url
         if url.scheme not in ("http", "https") or not url.host or url.raw_user is not None or url.raw_password is not None:
             raise ValueError
-        origin = (url.scheme, url.host, url.port)
-        if url.port == 0 or url.fragment or (base is not None and origin != (base.scheme, base.host, base.port)):
+        # Same scheme and host; the port may differ. Tapo serves each PullPoint on its own port
+        # (http://<camera>:1024/event-1024_1024), as ONVIF Core 8.1.2 allows for services.
+        if url.port == 0 or url.fragment or (base is not None and (url.scheme, url.host) != (base.scheme, base.host)):
             raise ValueError
         return url
     except ValueError:
