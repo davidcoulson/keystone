@@ -320,6 +320,9 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    # Other Keystone dashboards (e.g. http://127.0.0.1:8089) whose AI Port cameras this
+    # dashboard lists too; each peer must allow this host in its web.allowed_clients
+    peers: list[str] = field(default_factory=list)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -1200,6 +1203,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_PEERS", cfg.web, "peers", str),
     ]
     for suffix, target, attr, cast in env_map:
         raw_val = os.environ.get(env_var(suffix))

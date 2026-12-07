@@ -154,8 +154,9 @@ function Channels({ cam }: { cam: CameraView }) {
 
 const STATE_COPY = { live: "All channels streaming", partial: "Some channels idle", idle: "Not streaming" }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
+export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete, unreachablePorts = [] }: {
   cameras: CameraView[]
+  unreachablePorts?: string[]
   aiportEnabled: boolean
   range: HistoryRange | null
   incomplete: boolean
@@ -166,7 +167,10 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
         title="Cameras"
-        meta={cameras.length ? `${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed` : undefined}
+        meta={cameras.length
+          ? `${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed`
+            + (unreachablePorts.length ? ` · ${unreachablePorts.join(", ")} unreachable` : "")
+          : undefined}
       />
       {cameras.length === 0 ? (
         <Empty className="border bg-card">
@@ -215,9 +219,14 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                       </Tooltip>
                       <div className="min-w-0">
                         <p className="truncate font-medium">{cam.name}</p>
-                        {(cam.showId || cam.hwaccelLabel) && (
+                        {(cam.showId || cam.hwaccelLabel || cam.port) && (
                           <div className="flex items-center gap-1.5">
                             {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                            {cam.port && (
+                              <SoftBadge className="h-4 px-1.5 text-[10px]" title="AI Port that pairs this camera">
+                                {cam.port}
+                              </SoftBadge>
+                            )}
                             {cam.hwaccelLabel && (
                               <SoftBadge tone="info" className="h-4 px-1.5 text-[10px]" title={`Hardware video decode via ${cam.hwaccelLabel}`}>
                                 {cam.hwaccelLabel}
@@ -244,7 +253,8 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                     title={incomplete ? "Some events in this period could not be saved" : undefined}>
                     {incomplete && "≥"}
                     {range
-                      ? cameraCounts ? fmtInt(cameraCounts[cam.id] ?? 0) : "—"
+                      ? cam.remote ? <span title="Counted on that AI Port's own dashboard">—</span>
+                        : cameraCounts ? fmtInt(cameraCounts[cam.id] ?? 0) : "—"
                       : fmtInt(cam.events + cam.audioEvents)}
                   </TableCell>
                 </TableRow>

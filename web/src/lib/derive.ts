@@ -1119,6 +1119,10 @@ export function overallHealth(services: ServiceView[]): HealthView {
 export type DetectionKey = "person" | "vehicle" | "animal" | "face" | "licensePlate" | "package"
 
 export interface CameraView {
+  /** AI Port that pairs the camera; empty unless web.peers lists other Keystone instances. */
+  port: string
+  /** Paired on a peer instance, so this dashboard's history has no events for it. */
+  remote: boolean
   id: string
   name: string
   showId: boolean
@@ -1209,6 +1213,8 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
       const width = num(cam.width)
       const height = num(cam.height)
       return {
+        port: "",
+        remote: false,
         id,
         name,
         showId: Boolean(id) && name !== id,
@@ -1241,6 +1247,26 @@ function decodeLabel(cam: PairedCamera): string | null {
     return "VA-API"
   }
   return null
+}
+
+/** This instance's cameras plus those of each reachable peer, labelled by AI Port when peers exist. */
+export function deriveAllCameras(status: KeystoneStatus): { cameras: CameraView[]; unreachable: string[] } {
+  const peers = Array.isArray(status.peers) ? status.peers : []
+  const local = deriveCameras(status)
+  if (!peers.length) return { cameras: local, unreachable: [] }
+  const own = str(obj<AiPortStatus>(status.aiport).hostname) || "This AI Port"
+  const cameras = local.map((c) => ({ ...c, port: own }))
+  const unreachable: string[] = []
+  for (const peer of peers) {
+    const name = str(peer?.name) || str(peer?.url) || "peer"
+    if (!peer?.ok) {
+      unreachable.push(name)
+      continue
+    }
+    const peerCams = deriveCameras({ aiport: peer.aiport, cameras: peer.cameras })
+    cameras.push(...peerCams.map((c) => ({ ...c, port: name, remote: true })))
+  }
+  return { cameras, unreachable }
 }
 
 export function cameraTotals(cameras: CameraView[]) {

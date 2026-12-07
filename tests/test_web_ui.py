@@ -537,3 +537,24 @@ def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("KEYSTONE_WEB_ALLOWED_CLIENTS", "hassio")
     with pytest.raises(ValueError, match=r"web\.allowed_clients: invalid entry"):
         load_config(path)
+
+
+async def test_status_app_includes_peer_ai_port_cameras() -> None:
+    peer_status = {
+        "aiport": {"hostname": "keystone-aiport-2", "pairedCameras": [{"deviceId": "AA11BB22CC33"}]},
+        "cameras": {"AA11BB22CC33": {"name": "Upstairs"}},
+    }
+    peer = TestServer(create_status_app(lambda: peer_status, lambda: []))
+    async with TestClient(peer) as peer_client:
+        down = "http://127.0.0.1:9"  # Nothing listens here: the peer is reported unreachable.
+        app = create_status_app(
+            lambda: {"aiport": {"hostname": "keystone-aiport"}}, lambda: [],
+            peers=f"{str(peer_client.make_url('')).rstrip('/')}, {down}",
+        )
+        async with TestClient(TestServer(app)) as client:
+            body = await (await client.get("/api/status")).json()
+    ok, failed = body["peers"]
+    assert ok["ok"] and ok["name"] == "keystone-aiport-2"
+    assert ok["aiport"]["pairedCameras"] == [{"deviceId": "AA11BB22CC33"}]
+    assert ok["cameras"] == {"AA11BB22CC33": {"name": "Upstairs"}}
+    assert failed == {"url": down, "ok": False, "name": down, "error": "ClientConnectorError"}

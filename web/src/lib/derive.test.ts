@@ -5,6 +5,7 @@ import {
   cameraTotals,
   captionLatencies,
   countCategories,
+  deriveAllCameras,
   deriveCameras,
   deriveServices,
   detectAcceleration,
@@ -602,6 +603,26 @@ describe("cameras", () => {
       ["video3", "L", true, false],
     ])
     expect(old.inputs).toBeNull()
+  })
+
+  it("lists peer AI Port cameras with their AI Port and reports unreachable peers", () => {
+    const { cameras, unreachable } = deriveAllCameras({
+      aiport: { enabled: true, hostname: "keystone-aiport", pairedCameras: [{ deviceId: "a" }] },
+      peers: [
+        {
+          ok: true, name: "keystone-aiport-2", cameras: { b: { name: "Upstairs" } },
+          aiport: { enabled: true, pairedCameras: [{ deviceId: "b" }] },
+        },
+        { ok: false, name: "http://127.0.0.1:8090" },
+      ],
+    })
+    expect(cameras.map((c) => [c.name, c.port, c.remote])).toEqual([
+      ["a", "keystone-aiport", false],
+      ["Upstairs", "keystone-aiport-2", true],
+    ])
+    expect(unreachable).toEqual(["http://127.0.0.1:8090"])
+    // Without peers nothing is labelled.
+    expect(deriveAllCameras({ aiport: { enabled: true, pairedCameras: [{ deviceId: "a" }] } }).cameras[0].port).toBe("")
   })
 
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {

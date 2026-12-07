@@ -245,6 +245,7 @@ export interface PairedCamera {
 
 export interface AiPortStatus {
   enabled?: boolean
+  hostname?: string
   connected?: boolean
   adopted?: boolean
   model?: string
@@ -281,7 +282,18 @@ export interface InferenceHealth {
   lastSuccessAt?: number | null
 }
 
+export interface PeerStatus {
+  url?: string
+  ok?: boolean
+  name?: string
+  error?: string
+  aiport?: AiPortStatus
+  cameras?: Record<string, string | { name?: string }>
+}
+
 export interface KeystoneStatus {
+  /** Other Keystone instances whose AI Port cameras this dashboard lists (web.peers). */
+  peers?: PeerStatus[]
   app?: string
   version?: string
   mac?: string
