@@ -1,5 +1,7 @@
 # Keystone — Open-Source Local AI Key for UniFi Protect
 # Copy to config.yaml and edit controller.host + vision.base_url.
+# KEYSTONE_* environment variables from container templates, Compose files, and
+# the Home Assistant app override this file. keystone run logs each override at startup.
 
 state_dir: /state
 log_level: INFO
@@ -113,6 +115,19 @@ vision:
   #
   # multimodal_content_order: text-first  # text-first (default) | image-first
   # structured_output: json_object       # json_object (default) | json_schema | none
+  # custom_prompt replaces DEFAULT_SYSTEM_PROMPT in src/keystone/vlm.py for event
+  # captions. Start with that prompt and keep its JSON output instructions, from
+  # "Return ONLY compact single-line JSON" through Schema, subjects, vehicle_interaction,
+  # and attributes. Captions and tags depend on those fields even when the backend
+  # offers structured output. On-demand AI Summaries use a separate fixed prompt.
+  # custom_prompt: |-
+  #   Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).
+  #   Describe the visible action in one sentence. Name local carriers such as
+  #   Royal Mail or DPD when their markings are visible.
+  #   Schema: {"description":"<=22 word sentence","tags":["lowercase"],"subjects":["person"|"vehicle"|"animal"|"package"],"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}
+  #   subjects: classes in description ([] if empty). animals: visible species ([] if none).
+  #   vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.
+  #   attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys.
   # extra_body:                     # Optional request fields for openai and openai-compatible
   #   reasoning_effort: "none"      # Disable reasoning on servers that support it
   #   chat_template_kwargs: {enable_thinking: false}  # On servers that support this option
@@ -152,6 +167,7 @@ acceleration:
   migraphx_precision: FP32          # FP32 | FP16 (AMD MIGraphX)
   # migraphx_cache_dir: /state/migraphx_cache  # Compiled MIGraphX programs, defaults to <state_dir>/migraphx_cache
   ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
+  # Unavailable vaapi/videotoolbox warns at AI Port startup. auto falls back silently.
   ffmpeg_device: /dev/dri/renderD128 # VA-API only
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
   # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the
@@ -275,6 +291,11 @@ lpr:
   max_plate_chars: 10
   min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
   max_frames: 6                     # Vehicle frames scanned per AI Key event
+  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per camera on AI Key (0 disables)
+  plate_formats: [us]               # Fix look-alikes (0/O, 1/I, 8/B ...) for these plate formats: us, de.
+                                    # A plate the OCR assigns to a country only uses that country's format.
+                                    # With no clear country, every listed format applies, but a fix then
+                                    # needs support from other reads or beam alternatives.
 
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags

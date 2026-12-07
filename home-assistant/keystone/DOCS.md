@@ -89,3 +89,5 @@ Use Home Assistant's app update controls for Keystone. Each app version runs the
 To check persistence, record an event found by a known query. Restart the app, then repeat the query and confirm the same AI Key is still adopted and the event still appears. Repeat after a Home Assistant app update when a newer version is available.
 
 Report problems in [Keystone's issue tracker](https://github.com/seeARMS/keystone/issues). Keystone is licensed under [Apache 2.0](https://github.com/seeARMS/keystone/blob/main/LICENSE). Website: [keystone.armstr.ng](https://keystone.armstr.ng) · Built by [Colin Armstrong](https://armstr.ng).
+
+Keystone is free. If it's useful to you, you can [support it](https://keystone.armstr.ng/support/) with a tip on Ko-fi or a GitHub sponsorship.

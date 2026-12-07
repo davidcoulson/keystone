@@ -216,6 +216,7 @@ class ControlService:
         self.connections = 0
         self.command_counts: dict[str, int] = {}
         self._last_protect_stt_enabled: bool | None = None
+        self._last_protect_lpr_enabled: bool | None = None
         self._post_vlm_by_camera: dict[str, bool] = {}
 
     @property
@@ -480,6 +481,7 @@ class ControlService:
             self.store.state.pop("changeAiInferAgentSettings", None)
             self.store.state.pop("protectFaceRecognitionUpdatedAtMs", None)
             self._last_protect_stt_enabled = None
+            self._last_protect_lpr_enabled = None
             self._post_vlm_by_camera.clear()
             self.store.state["management"] = {
                 "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
@@ -957,6 +959,20 @@ class ControlService:
                 elif self.config.stt.enabled and enable_stt and self._last_protect_stt_enabled is False:
                     LOG.info("Protect enabled Speech-to-Text (enableSTT=true)")
                 self._last_protect_stt_enabled = enable_stt
+            enable_lpr = body.get("enableLprRecognize")
+            if isinstance(enable_lpr, bool):
+                lpr_to_protect = self.config.lpr.enabled and self.config.lpr.native_protect
+                if lpr_to_protect and not enable_lpr and self._last_protect_lpr_enabled is not False:
+                    LOG.warning(
+                        "Protect reports License Plate Recognition disabled (enableLprRecognize=false) "
+                        "while lpr.enabled=true; plates this AI Key reads won't appear in Protect until it "
+                        "is enabled. On G4/G5 cameras, enable Legacy Camera Enhancement → License Plate "
+                        "Recognition (on Protect 7.4, at least one camera may also need All Motion turned "
+                        "on under Legacy Camera Enhancement)"
+                    )
+                elif lpr_to_protect and enable_lpr and self._last_protect_lpr_enabled is False:
+                    LOG.info("Protect enabled License Plate Recognition (enableLprRecognize=true)")
+                self._last_protect_lpr_enabled = enable_lpr
             return body
 
         if action in {"updateLcmSettings", "networkStatus"}:

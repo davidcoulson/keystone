@@ -327,6 +327,8 @@ def run_postgres_script(tmp_path):
     (pgdata / "PG_VERSION").write_text("17\n")
     config = tmp_path / "config.yaml"
     config.touch()
+    state = tmp_path / "state"
+    state.mkdir()
     hba = pgdata / "pg_hba.conf"
     hba.write_text("# existing pg_hba.conf\n")
 
@@ -337,7 +339,7 @@ def run_postgres_script(tmp_path):
                 "PATH": f"{bin_path}{os.pathsep}{os.defpath}",
                 "TEST_PYTHON": sys.executable,
                 "PGDATA": str(pgdata),
-                "KEYSTONE_STATE_DIR": str(tmp_path / "state"),
+                "KEYSTONE_STATE_DIR": str(state),
                 "KEYSTONE_CONFIG": str(config),
                 "KEYSTONE_CONTROLLER_HOST": "192.0.2.10",
                 "KEYSTONE_CONTROLLER_IP": "192.0.2.10",

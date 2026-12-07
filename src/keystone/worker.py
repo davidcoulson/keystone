@@ -41,6 +41,7 @@ from .lpr import (
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
     PlateEventResult,
+    StationaryPlateFilter,
     build_lpr_inference_payload,
     vehicle_attrs_from_vlm,
 )
@@ -1458,6 +1459,15 @@ def rewrite_export_to_mp4(url: str, window: tuple[int, int] | None = None) -> st
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(updated), parsed.fragment))
 
 
+def _split_identity_prompt_labels(identities: Sequence[Identity]) -> tuple[list[str], list[str]]:
+    people: list[str] = []
+    vehicles: list[str] = []
+    for identity in identities:
+        labels = vehicles if identity.kind == "vehicle" else people
+        labels.append(identity.prompt_label())
+    return people, vehicles
+
+
 class WorkerService:
     """Executes Protect AI Key jobs (recognizeKeyFrames, on-demand summaries, reverification)."""
 
@@ -1491,6 +1501,8 @@ class WorkerService:
         self.enhancer = enhancer
         self.stt = stt
         self.lpr = lpr
+        self._stationary_plates = StationaryPlateFilter(config.lpr.stationary_cooldown_seconds)
+        self._lpr_inflight: dict[tuple[str, str], asyncio.Event] = {}
         self.detector = detector
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.camera_name_lookup: Callable[[str], str] | None = None
@@ -2153,6 +2165,12 @@ class WorkerService:
         else:
             timestamps = [ts for ts in fallback_ts if clip_start <= ts <= clip_end][:max_frames]
         frames: list[tuple[int | None, bytes, list[tuple[int, tuple[float, float, float, float]]]]] = []
+        camera_id = str(body.get("camera") or "")
+        is_stationary = (
+            partial(self._stationary_plates.is_stationary, camera_id)
+            if self._stationary_plates.cooldown_seconds > 0
+            else None
+        )
         try:
             for ts in timestamps:
                 # Plates need pixels: decode LPR frames at up to 2560px instead of the 1280px
@@ -2167,14 +2185,69 @@ class WorkerService:
                 frames.append((ts, data, regions))
             if not frames:
                 return None
-            result = await self.lpr.analyze_frames(frames)
+            result = await self.lpr.analyze_frames(frames, is_stationary=is_stationary)
         except Exception as exc:
             self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
             return None
         self.lpr_events += 1
-        self.lpr_plates += len(result.plates)
         return result
+
+    def _release_lpr_claim(
+        self, claim: list[tuple[list[tuple[str, str]], asyncio.Event]]
+    ) -> None:
+        while claim:
+            keys, event = claim.pop()
+            for key in keys:
+                if self._lpr_inflight.get(key) is event:
+                    del self._lpr_inflight[key]
+            event.set()
+
+    async def _filter_and_claim_plates(
+        self,
+        camera_id: str,
+        event_id: str,
+        body: dict[str, Any],
+        result: PlateEventResult,
+        claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
+    ) -> None:
+        cam_key = normalize_camera_id(camera_id) or camera_id.strip()
+        if self._stationary_plates.cooldown_seconds > 0 and cam_key and result.plates:
+            while True:
+                pending = {
+                    ev
+                    for plate in result.plates
+                    if plate.text and (ev := self._lpr_inflight.get((cam_key, plate.text))) is not None
+                }
+                if not pending:
+                    break
+                await asyncio.gather(*(ev.wait() for ev in pending))
+            result.plates, result.suppressed_plates = self._stationary_plates.filter_plates(
+                camera_id, result.plates, record=False
+            )
+            if result.suppressed_plates:
+                LOG.debug(
+                    "LPR suppressed stationary event=%s cam=%s plates=%s",
+                    event_id,
+                    camera_id,
+                    [f"{p.text}:{p.confidence:.2f}" for p in result.suppressed_plates],
+                )
+            can_record = (
+                not self.config.lpr.native_protect
+                or body.get("ramType") == "videoWithRecognition"
+                or bool(body.get("vehicleMeta"))
+            )
+            if can_record and result.plates:
+                event = asyncio.Event()
+                keys: list[tuple[str, str]] = []
+                for plate in result.plates:
+                    if plate.text and (cam_key, plate.text) not in self._lpr_inflight:
+                        key = (cam_key, plate.text)
+                        self._lpr_inflight[key] = event
+                        keys.append(key)
+                if keys:
+                    claim.append((keys, event))
+        self.lpr_plates += len(result.plates)
 
     def _plate_identities(self, result: PlateEventResult | None) -> list[Identity]:
         if result is None:
@@ -3833,6 +3906,17 @@ class WorkerService:
             return None
 
     async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
+        lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]] = []
+        try:
+            await self._run_recognize_keyframes_impl(job, lpr_claim)
+        finally:
+            self._release_lpr_claim(lpr_claim)
+
+    async def _run_recognize_keyframes_impl(
+        self,
+        job: _QueuedJob,
+        lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
+    ) -> None:
         started = time.monotonic()
         body = job.payload
         camera_id = str(body["camera"])
@@ -4054,6 +4138,8 @@ class WorkerService:
             fallback_ts=chosen,
         )
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
+        if plate_result is not None:
+            await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
         if plate_result is not None and plate_result.plates:
             LOG.info(
                 "LPR event=%s cam=%s plates=%s (%d frames, %dms)",
@@ -4193,7 +4279,8 @@ class WorkerService:
                                 prop_person_origin = None
                         if propagated_person is not None:
                             identities = [*identities, propagated_person]
-                if not any(i.kind == "vehicle" for i in identities):
+                has_suppressed_plates = bool(plate_result and plate_result.suppressed_plates)
+                if not any(i.kind == "vehicle" for i in identities) and not has_suppressed_plates:
                     found_v = self._find_vehicle_identity_propagation_with_origin(
                         camera_id=camera_id,
                         start_ms=start_ms,
@@ -4205,6 +4292,7 @@ class WorkerService:
                         propagated_vehicle, v_origin_ms, v_origin_rec = found_v
                         prop_vehicle_origin = (v_origin_ms, v_origin_rec)
                         identities = [*identities, propagated_vehicle]
+                people_labels, vehicle_labels = _split_identity_prompt_labels(identities)
                 vlm_result = await self._vlm_gate.describe_caption(
                     slot,
                     partial(
@@ -4213,7 +4301,8 @@ class WorkerService:
                         camera_id=camera_id,
                         frame_offsets_s=vlm_offsets,
                         hint=hint,
-                        people=[i.prompt_label() for i in identities],
+                        people=people_labels,
+                        vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
                     ),
                 )
@@ -4544,7 +4633,10 @@ class WorkerService:
             # VLM colour/type describe the scene, so only attach them to a lone vehicle.
             vehicle_attrs = (
                 {next(iter(vehicle_tids)): vlm_vehicle_attrs}
-                if len(vehicle_tids) == 1 and None not in vehicle_tids and vlm_vehicle_attrs
+                if len(vehicle_tids) == 1
+                and None not in vehicle_tids
+                and not plate_result.suppressed_plates
+                and vlm_vehicle_attrs
                 else None
             )
             lpr_payload, lpr_images = build_lpr_inference_payload(
@@ -4580,6 +4672,15 @@ class WorkerService:
             indexed_objects = 0
         elif "lpr" in extra_parts:
             self.lpr_uploads += 1
+        if plate_result is not None:
+            plates_to_record = list(plate_result.suppressed_plates)
+            if plate_result.plates and (
+                not self.config.lpr.native_protect or (delivered and "lpr" in extra_parts)
+            ):
+                plates_to_record.extend(plate_result.plates)
+            if plates_to_record:
+                self._stationary_plates.record_plates(camera_id, plates_to_record)
+        self._release_lpr_claim(lpr_claim)
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]
@@ -4688,6 +4789,7 @@ class WorkerService:
                     queries=query_embeddings,
                     trigger_objects=trigger_objects,
                 )
+                people_labels, vehicle_labels = _split_identity_prompt_labels(identities)
                 vlm_result = await self._vlm_gate.describe_caption(
                     slot,
                     partial(
@@ -4695,7 +4797,8 @@ class WorkerService:
                         [img_bytes],
                         camera_id=camera_id,
                         hint=hint,
-                        people=[i.prompt_label() for i in identities],
+                        people=people_labels,
+                        vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
                     ),
                 )
@@ -5123,6 +5226,7 @@ class WorkerService:
             list(self._event_identities.get(evt_id, [])),
             face_result.identities if face_result else [],
         )
+        people_labels, vehicle_labels = _split_identity_prompt_labels(identities)
         job.set_phase("vlm_wait")
         async with self._vlm_gate.summary(evt_id):
             job.set_phase("inference")
@@ -5137,7 +5241,8 @@ class WorkerService:
                 camera_id=cam_id,
                 summary_only=True,
                 hint=hint,
-                people=[i.prompt_label() for i in identities],
+                people=people_labels,
+                vehicles=vehicle_labels,
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         job.set_phase("callback")
