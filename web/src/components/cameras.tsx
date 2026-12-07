@@ -116,7 +116,6 @@ function Channels({ cam }: { cam: CameraView }) {
               <StatusDot tone={ch.connected ? "ok" : "off"} />
               {ch.resolution || ch.name}
               {ch.resolution && ch.fps ? <span className="text-muted-foreground">· {ch.fps} fps</span> : null}
-              {ch.scaled && <span className="text-info">GPU</span>}
             </span>
           </TooltipTrigger>
           <TooltipContent>
