@@ -130,7 +130,7 @@ function Channels({ cam }: { cam: CameraView }) {
           <TooltipContent>
             {ch.tier ? `${TIER_NAMES[ch.tier]} (${ch.name}) · ` : ch.resolution ? `${ch.name} · ` : ""}{ch.connected ? "Streaming" : "Idle"} · {fmtBytes(ch.bytes)} relayed
             <span className="block">
-              {ch.scaled ? "Downscaled from the camera stream on the GPU" : "Camera stream, passed through"}
+              {ch.scaled ? "Downscaled by Keystone from the camera stream" : "Camera stream, passed through"}
             </span>
             <span className="block font-mono opacity-70">{ch.stream}</span>
           </TooltipContent>

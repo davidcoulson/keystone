@@ -377,6 +377,10 @@ class LocalFlvSubscription:
         if self.closed:
             return
         if self._queued_bytes + len(data) > _LOCAL_QUEUE_BYTES or self._queue.full():
+            LOG.warning(
+                "Local FLV subscriber for %s fell behind (%d tags, %d bytes queued); closing it",
+                self._relay.device_id, self._queue.qsize(), self._queued_bytes,
+            )
             self.close(source_ended=True)
             return
         self._queue.put_nowait(data)
@@ -1111,13 +1115,13 @@ class FlvStreamRelay:
         args = [self.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+nobuffer"]
         if not scaling:
             args.extend(["-nostdin", "-rtsp_transport", "tcp", "-probesize", "1000000", "-analyzeduration", "2000000"])
-        if self.transcoding or scaling:
+        if self.transcoding:
             args.extend([
                 "-hwaccel", "vaapi", "-hwaccel_device", self.transcode_vaapi_device,
                 "-hwaccel_output_format", "vaapi",
             ])
         if scaling:
-            args.extend(["-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0", "-map", "0:v:0"])
+            args.extend(["-threads", "2", "-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0", "-map", "0:v:0"])
         else:
             args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
         if scaling:
@@ -1125,9 +1129,13 @@ class FlvStreamRelay:
             width, height = self.scale
             kbps = max(300, width * height * 2 // 1000)  # ~1.8 Mbps at 720p, ~460 kbps at 360p
             args.extend([
-                "-vf", f"scale_vaapi=w={width}:h={height}",
-                "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
-                "-b:v", f"{kbps}k", "-maxrate", f"{kbps * 3 // 2}k", "-force_key_frames", "source",
+                # CPU, not VA-API: a small iGPU already busy with transcodes and detection
+                # fell behind at ~12 fps, while x264 does a 640px stream in ~0.1 core.
+                "-vf", f"scale={width}:{height}:flags=fast_bilinear",
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-threads", "1",
+                "-profile:v", "high", "-bf", "0",
+                "-b:v", f"{kbps}k", "-maxrate", f"{kbps * 3 // 2}k", "-bufsize", f"{kbps * 2}k",
+                "-force_key_frames", "source",
             ])
         elif self.transcoding:
             # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.

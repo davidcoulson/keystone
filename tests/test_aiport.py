@@ -3272,8 +3272,8 @@ async def test_flv_relay_scales_paired_relay_with_vaapi(tmp_path: Path):
             while not (fed.exists() and fed.stat().st_size and relay._consecutive_failures):
                 await asyncio.sleep(0.05)
         args = seen.read_text()
-        assert "-i pipe:0" in args and "scale_vaapi=w=640:h=360" in args and "-an" in args
-        assert "rtsp" not in args and "h264_vaapi" in args
+        assert "-i pipe:0" in args and "scale=640:360:flags=fast_bilinear" in args and "-an" in args
+        assert "rtsp" not in args and "libx264" in args and "vaapi" not in args
         assert fed.read_bytes() == b"FLV"
         # A failed encode retries instead of disabling the channel, and frees its subscription.
         assert not relay.avc_incompatible and not source._local_subscribers
