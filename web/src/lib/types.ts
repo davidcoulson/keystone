@@ -212,6 +212,7 @@ export interface CameraInput {
   fps?: number
   audio?: boolean
   use?: "relay" | "audio"
+  channels?: string[]
 }
 
 export interface PairedCamera {

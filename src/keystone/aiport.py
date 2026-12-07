@@ -2152,10 +2152,15 @@ class AiPortService:
                 continue
             p = profiles.get(relay.rtsp_url)
             w, h, fps = (p.width, p.height, p.fps or cam.fps) if p else (cam.width, cam.height, cam.fps)
+            feeds = set(relay.active_channels)
+            if relay is cam.relay:  # Downscaled channels are made from the paired relay.
+                for url, scaled in cam.source_relays.items():
+                    if url.startswith(_SCALED_SOURCE):
+                        feeds.update(scaled.active_channels)
             inputs.append({
                 "path": urlsplit(relay.rtsp_url).path or "/",
                 "width": w, "height": h, "fps": fps,
-                "audio": relay.audio_active, "use": "relay",
+                "audio": relay.audio_active, "use": "relay", "channels": sorted(feeds),
             })
         vad = cam.audio_vad_task is not None and not cam.audio_vad_task.done()
         local = self._local_flv_relay(cam)

@@ -581,7 +581,7 @@ describe("cameras", () => {
           {
             deviceId: "a",
             inputs: [
-              { path: "/stream1", width: 2304, height: 1296, fps: 15, audio: false, use: "relay" },
+              { path: "/stream1", width: 2304, height: 1296, fps: 15, audio: false, use: "relay", channels: ["video1", "video3"] },
               { path: "/stream1", audio: true, use: "audio" },
             ],
             channels: {
@@ -594,12 +594,12 @@ describe("cameras", () => {
       },
     })
     expect(cam.inputs).toEqual([
-      { path: "/stream1", resolution: "2304×1296", fps: 15, audio: false, audioOnly: false },
-      { path: "/stream1", resolution: "", fps: 0, audio: true, audioOnly: true },
+      { path: "/stream1", resolution: "2304×1296", fps: 15, audio: false, audioOnly: false, feeds: ["H", "L"] },
+      { path: "/stream1", resolution: "", fps: 0, audio: true, audioOnly: true, feeds: [] },
     ])
-    expect(cam.channels.map((c) => [c.name, c.scaled, c.audio])).toEqual([
-      ["video1", false, true],
-      ["video3", true, false],
+    expect(cam.channels.map((c) => [c.name, c.tier, c.scaled, c.audio])).toEqual([
+      ["video1", "H", false, true],
+      ["video3", "L", true, false],
     ])
     expect(old.inputs).toBeNull()
   })

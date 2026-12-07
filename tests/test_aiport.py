@@ -3244,6 +3244,7 @@ async def test_single_stream_scales_medium_and_low_from_paired_relay(tmp_path: P
         # The dashboard sees one camera stream feeding a copied High and two downscaled channels.
         assert svc._camera_inputs(cam) == [{
             "path": "/stream1", "width": 2304, "height": 1296, "fps": 15, "audio": True, "use": "relay",
+            "channels": ["video1", "video2", "video3"],
         }]
         status = svc._channel_status(cam)
         assert [status[ch]["scaled"] for ch in ("video1", "video2", "video3")] == [False, True, True]

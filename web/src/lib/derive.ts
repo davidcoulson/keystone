@@ -1126,11 +1126,11 @@ export interface CameraView {
   fps: number
   state: "live" | "partial" | "idle"
   channels: {
-    name: string; connected: boolean; bytes: number; stream: string; resolution: string; fps: number
+    name: string; tier: string; connected: boolean; bytes: number; stream: string; resolution: string; fps: number
     scaled: boolean; audio: boolean
   }[]
   /** Streams opened on the camera; null when the status predates this field. */
-  inputs: { path: string; resolution: string; fps: number; audio: boolean; audioOnly: boolean }[] | null
+  inputs: { path: string; resolution: string; fps: number; audio: boolean; audioOnly: boolean; feeds: string[] }[] | null
   bytes: number
   hwaccelLabel: string | null
   detections: { key: DetectionKey; count: number }[]
@@ -1156,6 +1156,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         .sort((a, b) => Number(!a.startsWith("video")) - Number(!b.startsWith("video")) || a.localeCompare(b))
         .map((k) => ({
           name: k,
+          tier: channelTier(k),
           connected: Boolean(channelMap[k]?.connected),
           bytes: num(channelMap[k]?.bytesSent),
           stream: str(channelMap[k]?.streamName) || k,
@@ -1168,7 +1169,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         }))
       if (!channels.length) {
         channels.push({
-          name: "relay", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay",
+          name: "relay", tier: "", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay",
           resolution: "", fps: 0, scaled: false, audio: false,
         })
       }
@@ -1179,6 +1180,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
             fps: num(i?.fps),
             audio: Boolean(i?.audio),
             audioOnly: i?.use === "audio",
+            feeds: (Array.isArray(i?.channels) ? i.channels : []).map((c) => channelTier(String(c))).filter(Boolean),
           }))
         : null
       const live = channels.filter((c) => c.connected).length
@@ -1224,6 +1226,13 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         audioEvents: num(cam.audioEventsEmitted),
       } satisfies CameraView
     })
+}
+
+const TIERS: Record<string, string> = { video1: "H", video2: "M", video3: "L" }
+
+/** Protect's quality letter for a channel: High, Medium, Low. */
+export function channelTier(name: string): string {
+  return TIERS[name] ?? ""
 }
 
 function decodeLabel(cam: PairedCamera): string | null {

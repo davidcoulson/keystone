@@ -63,6 +63,8 @@ function DetectionIcons({ cam }: { cam: CameraView }) {
   )
 }
 
+const TIER_NAMES: Record<string, string> = { H: "High", M: "Medium", L: "Low" }
+
 const CHIP = "inline-flex h-6 items-center gap-1.5 rounded-md border bg-background px-2 font-mono text-[11px]"
 
 function Inputs({ cam }: { cam: CameraView }) {
@@ -87,12 +89,18 @@ function Inputs({ cam }: { cam: CameraView }) {
                 <span className="text-muted-foreground">· {input.resolution}{input.fps ? ` · ${input.fps} fps` : ""}</span>
               ) : null}
               {input.audio && !input.audioOnly && <AudioLines className="size-3 text-muted-foreground" strokeWidth={1.75} />}
+              {input.feeds.length > 0 && (
+                <span className="text-muted-foreground">→ <span className="text-foreground">{input.feeds.join(" ")}</span></span>
+              )}
             </span>
           </TooltipTrigger>
           <TooltipContent>
             {input.audioOnly
               ? "Sound detection opens this extra camera session because the relay carries no audio"
               : `One session on the camera${input.audio ? ", video and audio" : ", video only"}`}
+            {input.feeds.length > 0 && (
+              <span className="block">Feeds {input.feeds.map((t) => TIER_NAMES[t] ?? t).join(", ")}</span>
+            )}
           </TooltipContent>
         </Tooltip>
       ))}
@@ -114,12 +122,13 @@ function Channels({ cam }: { cam: CameraView }) {
               )}
             >
               <StatusDot tone={ch.connected ? "ok" : "off"} />
+              {ch.tier && <span className="font-semibold">{ch.tier}</span>}
               {ch.resolution || ch.name}
               {ch.resolution && ch.fps ? <span className="text-muted-foreground">· {ch.fps} fps</span> : null}
             </span>
           </TooltipTrigger>
           <TooltipContent>
-            {ch.resolution ? `${ch.name} · ` : ""}{ch.connected ? "Streaming" : "Idle"} · {fmtBytes(ch.bytes)} relayed
+            {ch.tier ? `${TIER_NAMES[ch.tier]} (${ch.name}) · ` : ch.resolution ? `${ch.name} · ` : ""}{ch.connected ? "Streaming" : "Idle"} · {fmtBytes(ch.bytes)} relayed
             <span className="block">
               {ch.scaled ? "Downscaled from the camera stream on the GPU" : "Camera stream, passed through"}
             </span>
