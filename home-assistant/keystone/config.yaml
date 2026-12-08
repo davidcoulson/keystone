@@ -29,6 +29,7 @@ options:
   backfill_older_events: false
 schema:
   controller_ip: str
+  trusted_peers: str?
   memory_profile: list(full|balanced|lite)
   embeddings_model: list(openai-vit-l-14|laion-vit-l-14)
   vision_provider: list(ollama|openai-compatible|openai|anthropic|openvino|disabled)

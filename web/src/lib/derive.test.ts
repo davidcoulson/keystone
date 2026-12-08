@@ -636,6 +636,21 @@ describe("services", () => {
     expect(health.attention.map((s) => s.id)).toEqual(["control"])
   })
 
+  it("counts the AI Port once and identifies the cameras missing analyzed frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true },
+      { name: "Garage", analyzerStalled: true },
+      { name: "Porch", framesAnalyzed: 0 },
+    ] } }
+    const services = deriveServices(input, [], [])
+    expect(services.find((s) => s.id === "aiport")).toMatchObject({
+      tone: "warn", notice: "No frames analyzed for at least three minutes on Back gate, Garage.",
+    })
+    const health = overallHealth(services)
+    expect(health.attention.map((s) => s.id)).toEqual(["aiport"])
+    expect(health.detail).toBe("7 of 8 services healthy")
+  })
+
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
     expect(services).toHaveLength(8)

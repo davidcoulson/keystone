@@ -2,6 +2,7 @@
 # Copy to config.yaml and edit controller.host + vision.base_url.
 # KEYSTONE_* environment variables from container templates, Compose files, and
 # the Home Assistant app override this file. keystone run logs each override at startup.
+# Keystone ignores unknown YAML settings and logs a warning with the full dotted key.
 
 state_dir: /state
 log_level: INFO
@@ -22,6 +23,7 @@ device:
   hostname: keystone
   mgmt_port: 8080
   discovery_enabled: true
+  # discovery_controller_port: 0    # Temporary Protect UDP port for cross-VLAN adoption (0 disables)
   username: ubnt
   password: ubnt                    # Initial adoption password (Protect rotates it on adoption)
   sync_postgres_password: false     # Sync rotated password to PostgreSQL 'unifi-protect' role (for Find Anything)
@@ -78,6 +80,7 @@ aiport:
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
+  substream_discovery: true         # Query ONVIF GetProfiles so Protect video2/video3 use the camera's H.264 substream
   # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.
   animal_clip_verify: false
   animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
@@ -176,7 +179,10 @@ acceleration:
   # migraphx_cache_dir: /state/migraphx_cache  # Compiled MIGraphX programs, defaults to <state_dir>/migraphx_cache
   ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
   # Unavailable vaapi/videotoolbox warns at AI Port startup. auto falls back silently.
-  ffmpeg_device: /dev/dri/renderD128 # VA-API only
+  ffmpeg_device: /dev/dri/renderD128 # VA-API decoding and encoding
+  ffmpeg_transcode: auto            # auto | none | vaapi (AI Port H.265 relay)
+  ffmpeg_transcode_rc_mode: bitrate  # bitrate | cqp
+  ffmpeg_transcode_qp: 26            # 1–51, used only with cqp
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
   # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the
   # Docker restart policy brings it back with a fresh GPU context.
@@ -219,6 +225,21 @@ embeddings:
   retroactive_max_queued: 50        # Holds one full Protect batch at idle (separate from max_queue_size)
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
+
+# Find Anything query language. Set language: nl, de or fr and translation.enabled: true for offline
+# Dutch, German or French.
+search:
+  language: en                # en | nl | de | fr | auto
+  auto_default_language: en   # en | nl | de | fr, used when auto has no clear match
+  translation:
+    enabled: false
+    backend: dictionary       # none | dictionary | ollama
+    fallback_to_original: true # Use the original visual text if Ollama fails
+    timeout_seconds: 5
+    cache_size: 256            # 0 disables the Ollama translation cache
+    ollama:
+      base_url: ""             # Reuse vision.base_url for Ollama vision, otherwise http://127.0.0.1:11434
+      model: ""                # Reuse vision.model for Ollama vision, or specify an installed model
 
 # Optional local face recognition. Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
@@ -299,7 +320,7 @@ lpr:
   max_plate_chars: 10
   min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
   max_frames: 6                     # Vehicle frames scanned per AI Key event
-  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per camera on AI Key (0 disables)
+  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per AI Key camera, near-identical reads included (0 disables)
   plate_formats: [us]               # Fix look-alikes (0/O, 1/I, 8/B ...) for these plate formats: us, de.
                                     # A plate the OCR assigns to a country only uses that country's format.
                                     # With no clear country, every listed format applies, but a fix then

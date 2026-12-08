@@ -9,9 +9,10 @@ import os
 import re
 import secrets
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -19,6 +20,8 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
+
+LOG = logging.getLogger(__name__)
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -184,6 +187,9 @@ class AccelerationConfig:
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
     ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
     ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
+    ffmpeg_transcode: str = "auto"
+    ffmpeg_transcode_rc_mode: str = "bitrate"
+    ffmpeg_transcode_qp: int = 26
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
     # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
@@ -224,6 +230,33 @@ class EmbeddingsConfig:
     retroactive_batch_delay_ms: int = 0
     reverification: bool = True
     max_objects_per_event: int = 8
+
+
+@dataclass
+class SearchOllamaConfig:
+    base_url: str = ""
+    model: str = ""
+
+
+@dataclass
+class SearchTranslationConfig:
+    enabled: bool = False
+    backend: str = "dictionary"
+    fallback_to_original: bool = True
+    timeout_seconds: float = 5.0
+    cache_size: int = 256
+    ollama: SearchOllamaConfig = field(default_factory=SearchOllamaConfig)
+
+
+@dataclass
+class SearchConfig:
+    language: str = "en"
+    auto_default_language: str = "en"
+    translation: SearchTranslationConfig = field(default_factory=SearchTranslationConfig)
+
+    @property
+    def uses_ollama(self) -> bool:
+        return self.language != "en" and self.translation.enabled and self.translation.backend == "ollama"
 
 
 @dataclass
@@ -434,8 +467,10 @@ class AiPortConfig:
     audio_alarms_cooldown_ms: int = 5000
     audio_alarms_max_event_seconds: float = 90.0
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
-    # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
+    # Initial FLV audio header wait before falling back to video-only (retried on reconnect).
     flv_audio_header_timeout: float = 15.0
+    # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
+    substream_discovery: bool = True
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -486,6 +521,7 @@ class Config:
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
+    search: SearchConfig = field(default_factory=SearchConfig)
 
     @property
     def effective_aiport_bind_host(self) -> str:
@@ -541,6 +577,7 @@ class Config:
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
+        self.validate_search()
         self.validate_resource_tuning()
         self.validate_stt()
         self.validate_lpr()
@@ -695,6 +732,10 @@ class Config:
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
+        if isinstance(self.aiport.substream_discovery, str):
+            self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
+        if not isinstance(self.aiport.substream_discovery, bool):
+            raise ValueError("aiport.substream_discovery must be a boolean")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -853,6 +894,8 @@ class Config:
             ("coreml_compute_units", COREML_COMPUTE_UNITS),
             ("coreml_model_format", COREML_MODEL_FORMATS),
             ("migraphx_precision", MIGRAPHX_PRECISIONS),
+            ("ffmpeg_transcode", ("auto", "none", "vaapi")),
+            ("ffmpeg_transcode_rc_mode", ("bitrate", "cqp")),
         ):
             value = str(getattr(acc, field_name) or choices[0]).strip()
             normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
@@ -871,6 +914,14 @@ class Config:
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
+        qp_error = "acceleration.ffmpeg_transcode_qp must be an integer from 1 to 51"
+        try:
+            qp = int(str(acc.ffmpeg_transcode_qp))
+        except ValueError as exc:
+            raise ValueError(qp_error) from exc
+        if not 1 <= qp <= 51:
+            raise ValueError(qp_error)
+        acc.ffmpeg_transcode_qp = qp
         acc.restart_on_gpu_loss = (
             _as_bool(acc.restart_on_gpu_loss)
             if isinstance(acc.restart_on_gpu_loss, str)
@@ -882,6 +933,57 @@ class Config:
         acc.gpu_loss_window_minutes = int(acc.gpu_loss_window_minutes)
         if acc.gpu_loss_window_minutes < 1:
             raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
+
+    def validate_search(self) -> None:
+        from .languages import LANGUAGE_CODES
+
+        search = self.search
+        for key, allowed in (
+            ("language", LANGUAGE_CODES | {"auto"}),
+            ("auto_default_language", LANGUAGE_CODES),
+        ):
+            value = getattr(search, key)
+            if not isinstance(value, str) or value.strip().lower() not in allowed:
+                raise ValueError(f"search.{key} must be one of {', '.join(sorted(allowed))}")
+            setattr(search, key, value.strip().lower())
+
+        translation = search.translation
+        for key in ("enabled", "fallback_to_original"):
+            if not isinstance(getattr(translation, key), bool):
+                raise ValueError(f"search.translation.{key} must be a boolean")
+        if isinstance(translation.backend, str):
+            translation.backend = translation.backend.strip().lower()
+        if not isinstance(translation.backend, str) or translation.backend not in {"none", "dictionary", "ollama"}:
+            raise ValueError("search.translation.backend must be 'none', 'dictionary', or 'ollama'")
+
+        timeout = translation.timeout_seconds
+        if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+            raise ValueError("search.translation.timeout_seconds must be greater than 0 and at most 60")
+        if type(translation.cache_size) is not int or not 0 <= translation.cache_size <= 4096:
+            raise ValueError("search.translation.cache_size must be an integer from 0 to 4096")
+
+        ollama = translation.ollama
+        for key in ("base_url", "model"):
+            value = getattr(ollama, key)
+            if not isinstance(value, str):
+                raise ValueError(f"search.translation.ollama.{key} must be a string")
+            setattr(ollama, key, value.strip())
+        if ollama.base_url:
+            _validate_search_ollama_url(ollama.base_url)
+        if ollama.model and not _is_ollama_model_name(ollama.model):
+            raise ValueError("search.translation.ollama.model must be a model name without whitespace")
+        if search.uses_ollama:
+            self.search_ollama_settings()
+
+    def search_ollama_settings(self) -> tuple[str, str]:
+        ollama = self.search.translation.ollama
+        reuse_vision = self.vision.provider.strip().lower() == "ollama"
+        base_url = ollama.base_url or (self.vision.base_url if reuse_vision else VisionConfig.base_url)
+        model = ollama.model or (self.vision.model if reuse_vision else "")
+        _validate_search_ollama_url(base_url)
+        if not _is_ollama_model_name(model):
+            raise ValueError("search.translation.ollama.model requires an Ollama text-generation model")
+        return base_url, model
 
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
@@ -975,14 +1077,40 @@ class Config:
         )
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
+        self.vision.provider = self.vision.provider.strip().lower()
 
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
+def _search_env_bool(value: str) -> bool:
+    if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+        raise ValueError("search translation environment settings must be boolean")
+    return _as_bool(value)
+
+
+def _is_ollama_model_name(value: str) -> bool:
+    return isinstance(value, str) and bool(value) and value.isprintable() and not any(c.isspace() for c in value)
+
+
+def _validate_search_ollama_url(value: str) -> None:
+    try:
+        url = urlsplit(value if isinstance(value, str) else "")
+        if (
+            url.scheme in {"http", "https"} and url.hostname and url.username is None
+            and not any(char in value for char in "?#\\") and (url.port is None or url.port > 0)
+            and value.isprintable() and not any(c.isspace() for c in value)
+        ):
+            return
+    except ValueError:
+        pass
+    raise ValueError("search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment")
+
+
+def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, CameraContextConfig]:
     parsed: dict[str, CameraContextConfig] = {}
+    field_names = {item.name for item in fields(CameraContextConfig)}
     for cam_id, entry in raw.items():
         key = str(cam_id).strip()
         if not key or entry is None:
@@ -992,6 +1120,7 @@ def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
         elif isinstance(entry, str):
             parsed[key] = CameraContextConfig(hint=entry.strip())
         elif isinstance(entry, dict):
+            unknown_keys.extend(f"cameras.{key}.{setting}" for setting in entry if setting not in field_names)
             parsed[key] = CameraContextConfig(
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
@@ -1024,27 +1153,34 @@ def _parse_onvif_motion_sources(raw: Any) -> dict[str, OnvifMotionSource]:
     return parsed
 
 
-def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
+def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix: str = "") -> None:
+    field_names = {item.name for item in fields(obj)}
     for key, value in data.items():
-        if hasattr(obj, key) and value is not None:
-            current = getattr(obj, key)
-            if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
-                setattr(obj, key, _parse_cameras(value))
-            elif isinstance(obj, AiPortConfig) and key == "camera_motion_events":
-                mode = "off" if value is False else value
-                if mode not in ("auto", "off"):
-                    raise ValueError("aiport.camera_motion_events must be auto or off")
-                obj.camera_motion_events = mode
-            elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
-                obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
-            elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
-                setattr(obj, key, _parse_vehicles(value))
-            elif isinstance(current, Path):
-                setattr(obj, key, Path(value))
-            elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
-                _merge_dict(current, value)
-            else:
-                setattr(obj, key, value)
+        if key not in field_names:
+            unknown_keys.append(f"{prefix}{key}")
+            continue
+        if value is None:
+            continue
+        current = getattr(obj, key)
+        if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+            setattr(obj, key, _parse_cameras(value, unknown_keys))
+        elif isinstance(obj, AiPortConfig) and key == "camera_motion_events":
+            mode = "off" if value is False else value
+            if mode not in ("auto", "off"):
+                raise ValueError("aiport.camera_motion_events must be auto or off")
+            obj.camera_motion_events = mode
+        elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
+            obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
+        elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
+            setattr(obj, key, _parse_vehicles(value))
+        elif isinstance(current, Path):
+            setattr(obj, key, Path(value))
+        elif is_dataclass(current) and isinstance(value, dict):
+            _merge_dict(current, value, unknown_keys, f"{prefix}{key}.")
+        elif isinstance(current, SearchConfig | SearchTranslationConfig | SearchOllamaConfig):
+            raise ValueError(f"search configuration section {key!r} must be a mapping")
+        else:
+            setattr(obj, key, value)
 
 
 # Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
@@ -1070,8 +1206,9 @@ def load_config(
     *,
     use_env: bool = True,
     env_messages: list[tuple[int, str]] | None = None,
+    yaml_warnings: list[str] | None = None,
 ) -> Config:
-    """Load YAML and environment values, optionally collecting sanitized startup messages."""
+    """Load config and log unknown YAML keys, or collect warnings for startup logging."""
     cfg = Config()
     raw: dict[str, Any] = {}
     path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
@@ -1085,7 +1222,14 @@ def load_config(
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
-        _merge_dict(cfg, raw)
+        unknown_keys: list[str] = []
+        _merge_dict(cfg, raw, unknown_keys)
+        for key in unknown_keys:
+            message = f"Ignoring unknown YAML key {key!r}"
+            if yaml_warnings is None:
+                LOG.warning("%s", message)
+            else:
+                yaml_warnings.append(message)
 
     if not use_env:
         return cfg.resolve_defaults()
@@ -1161,6 +1305,7 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
@@ -1221,6 +1366,21 @@ def load_config(
         ),
         ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
+        ("ACCEL_FFMPEG_TRANSCODE", cfg.acceleration, "ffmpeg_transcode", str),
+        ("ACCEL_FFMPEG_TRANSCODE_RC_MODE", cfg.acceleration, "ffmpeg_transcode_rc_mode", str),
+        ("ACCEL_FFMPEG_TRANSCODE_QP", cfg.acceleration, "ffmpeg_transcode_qp", int),
+        ("SEARCH_LANGUAGE", cfg.search, "language", str),
+        ("SEARCH_AUTO_DEFAULT_LANGUAGE", cfg.search, "auto_default_language", str),
+        ("SEARCH_TRANSLATION_ENABLED", cfg.search.translation, "enabled", _search_env_bool),
+        ("SEARCH_TRANSLATION_BACKEND", cfg.search.translation, "backend", str),
+        (
+            "SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL",
+            cfg.search.translation, "fallback_to_original", _search_env_bool,
+        ),
+        ("SEARCH_TRANSLATION_TIMEOUT_SECONDS", cfg.search.translation, "timeout_seconds", float),
+        ("SEARCH_TRANSLATION_CACHE_SIZE", cfg.search.translation, "cache_size", int),
+        ("SEARCH_TRANSLATION_OLLAMA_BASE_URL", cfg.search.translation.ollama, "base_url", str),
+        ("SEARCH_TRANSLATION_OLLAMA_MODEL", cfg.search.translation.ollama, "model", str),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
         ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
         ("EMBEDDINGS_MODEL", cfg.embeddings, "model", str),
@@ -1316,7 +1476,16 @@ def load_config(
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
         ("WEB_PEERS", cfg.web, "peers", str),
     ]
-    sections = {id(value): key for key, value in vars(cfg).items()}
+    # Dotted paths of every nested section, so an option such as search.translation.enabled
+    # can be reported; a top-level-only map raised KeyError for those at startup.
+    sections: dict[int, str] = {}
+    pending: list[tuple[str, Any]] = [("", cfg)]
+    while pending:
+        prefix, node = pending.pop()
+        for key, value in vars(node).items():
+            if is_dataclass(value):
+                sections[id(value)] = f"{prefix}{key}"
+                pending.append((f"{prefix}{key}.", value))
     for suffix, target, attr, cast in env_map:
         name = env_var(suffix)
         raw_val = os.environ.get(name)
@@ -1328,7 +1497,9 @@ def load_config(
         if env_messages is not None and (ignored or value != old):
             section = "" if target is cfg else sections[id(target)]
             key = f"{section}.{attr}" if section else attr
-            yaml_section = raw.get(section) if section else raw
+            yaml_section: Any = raw
+            for part in section.split(".") if section else ():
+                yaml_section = yaml_section.get(part) if isinstance(yaml_section, dict) else None
             in_yaml = isinstance(yaml_section, dict) and yaml_section.get(attr) is not None
             if ignored:
                 source = "config.yaml" if in_yaml else "its default"

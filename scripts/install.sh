@@ -547,15 +547,38 @@ PY
   fi
 )
 
+apt_has_candidate() {
+  local candidate
+  candidate=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null | awk '$1 == "Candidate:" {print $2}')
+  [ -n "$candidate" ] && [ "$candidate" != "(none)" ]
+}
+
+dpkg_is_installed() {
+  local status
+  status=$(dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null || true)
+  [ "$status" = "install ok installed" ]
+}
+
 install_intel_drivers() {
   [ "$(uname -sm)" = "Linux x86_64" ] || return 0
-  local package candidate
+  # Debian 13 (Trixie) ships VA-API and the ICD loaders but omits intel-opencl-icd
+  # and libze-intel-gpu1. Fall back to Intel's verified release .debs (same set as
+  # the -intel Docker image) whenever APT has no OpenCL driver and none is installed.
+  local driver_script="$SRC_DIR/docker/install-intel.sh"
+  if ! apt_has_candidate intel-opencl-icd && ! dpkg_is_installed intel-opencl-icd; then
+    if [ -f "$driver_script" ] && grep -q -- '--drivers-only' "$driver_script"; then
+      sh "$driver_script" --drivers-only ||
+        die "Could not install Intel GPU compute drivers. Check connectivity to github.com and your APT repositories, or re-run with KEYSTONE_ACCEL=cpu if not using OpenVINO."
+      return 0
+    fi
+    printf 'Intel GPU compute packages are unavailable in APT and %s does not support --drivers-only. Re-run with a newer Keystone release (or KEYSTONE_REF=main) for Intel GPU inference.\n' "$driver_script" >&2
+  fi
+  local package
   local packages=()
-  for package in intel-media-va-driver intel-opencl-icd libze-intel-gpu1 ocl-icd-libopencl1 libva-drm2; do
-    candidate=$(LC_ALL=C apt-cache policy "$package" | awk '$1 == "Candidate:" {print $2}')
-    if [ -n "$candidate" ] && [ "$candidate" != "(none)" ]; then
+  for package in intel-media-va-driver intel-opencl-icd libze-intel-gpu1 ocl-icd-libopencl1 libva-drm2 libze1; do
+    if apt_has_candidate "$package"; then
       packages+=("$package")
-    else
+    elif ! dpkg_is_installed "$package"; then
       printf 'Intel GPU package %s is unavailable in the configured APT repositories.\n' "$package" >&2
     fi
   done
@@ -861,8 +884,8 @@ fi
 say "$version is running on $ip"
 env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
 import sys
+from keystone import ort_runtime
 from keystone.config import load_config
-from keystone.ort_runtime import openvino_available
 
 config_path, ip = sys.argv[1], sys.argv[2]
 c = load_config()
@@ -872,7 +895,15 @@ emb_label = "CLIP" if emb_backend == "clip" else emb_backend
 
 print(f"\nWhat's enabled (edit {config_path} anytime):")
 if getattr(c.acceleration, "enabled", True):  # Also support older KEYSTONE_REF releases.
-    openvino = "available" if openvino_available() else "unavailable"
+    if ort_runtime.openvino_available():
+        probe = getattr(ort_runtime, "probe_openvino_devices", None)
+        devices = probe() if callable(probe) else None
+        if devices:
+            openvino = f"available ({', '.join(device_id for device_id, _ in devices)})"
+        else:
+            openvino = "available"
+    else:
+        openvino = "unavailable"
     print(
         f"  Hardware acceleration       (provider: {c.acceleration.provider}, "
         f"OpenVINO: {openvino}, AI Port decode: {c.acceleration.ffmpeg_hwaccel})"

@@ -211,17 +211,25 @@ def _postgres_permissions(
     return role, extensions
 
 
-def external_postgres_url(env: Mapping[str, str]) -> str:
+def external_postgres_url(
+    env: Mapping[str, str],
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+) -> str:
     """Return keystone-aio's admin URL for an external server. psql reads the password from PGPASSWORD."""
-    upstream = ForwardConfig.from_env(env).upstream
+    upstream = ForwardConfig.from_env(env, config_path=config_path).upstream
     user = quote(env.get("KEYSTONE_POSTGRES_USER") or "keystone", safe="")
     return f"postgresql://{user}@{upstream}/postgres?sslmode=require"
 
 
 def external_postgres_admin_url(env: Mapping[str, str]) -> str:
     """Validate the AIO external PostgreSQL settings and return Keystone's admin URL."""
-    print(f"Using external PostgreSQL at {ForwardConfig.from_env(env).upstream}.", file=sys.stderr)
-    dsn = external_postgres_url(env)
+    config_path = env.get("KEYSTONE_CONFIG") or None
+    print(
+        f"Using external PostgreSQL at {ForwardConfig.from_env(env, config_path=config_path).upstream}.",
+        file=sys.stderr,
+    )
+    dsn = external_postgres_url(env, config_path=config_path)
     check_external_postgres(dsn)
     return dsn
 
@@ -433,8 +441,9 @@ def _report_acceleration(cfg: Config) -> None:
 
 
 def command(path: str | None) -> int:
+    resolved_config = default_config_path(path)
     try:
-        cfg = load_config(default_config_path(path))
+        cfg = load_config(resolved_config)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"doctor: {exc}", file=sys.stderr)
         return 1
@@ -455,7 +464,10 @@ def command(path: str | None) -> int:
                 try:
                     if os.environ.get("KEYSTONE_POSTGRES_HOST"):
                         # keystone-aio external mode passes this URL and password to the daemon only.
-                        cfg.device.postgres_admin_url = external_postgres_url(os.environ)
+                        cfg.device.postgres_admin_url = external_postgres_url(
+                            os.environ,
+                            config_path=resolved_config or os.environ.get("KEYSTONE_CONFIG") or None,
+                        )
                         os.environ.setdefault("PGPASSWORD", os.environ.get("KEYSTONE_POSTGRES_PASSWORD", ""))
                     tls, role, extensions = _postgres_checks(cfg, psql)
                 except ValueError:

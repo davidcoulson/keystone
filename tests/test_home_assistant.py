@@ -1,11 +1,15 @@
 import http.client
 import json
+import os
+import pwd
 import runpy
 import socketserver
+import stat
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -16,6 +20,9 @@ APP_DIR = Path(__file__).resolve().parents[1] / "home-assistant" / "keystone"
 launcher = runpy.run_path(str(APP_DIR / "run.py"))
 app_environment = launcher["app_environment"]
 dashboard_environment = launcher["dashboard_environment"]
+write_runtime_env = launcher["write_runtime_env"]
+load_cli_environment = launcher["load_cli_environment"]
+run_cli = launcher["run_cli"]
 CONSOLE_IP = "192.0.2.10"
 FEATURE_ENV = {
     "speech_to_text": "KEYSTONE_STT_ENABLED",
@@ -284,3 +291,145 @@ def test_invalid_vision_options_report_the_field_without_secrets(options, error)
     with pytest.raises(ValueError, match=error) as caught:
         app_environment({"controller_ip": CONSOLE_IP, **options})
     assert "example-key" not in str(caught.value)
+
+
+def test_trusted_peers_option_maps_and_validates(monkeypatch):
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["schema"]["trusted_peers"] == "str?"
+    assert "trusted_peers" not in manifest["options"]
+
+    env = app_environment({
+        "controller_ip": CONSOLE_IP,
+        "trusted_peers": " 198.51.100.1, , [2001:db8::1]/64 ",
+    })
+    assert env["KEYSTONE_CONTROLLER_TRUSTED_PEERS"] == "198.51.100.1/32,2001:db8::/64"
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    cfg = load_config(APP_DIR.parents[1] / "config.example.yaml")
+    assert cfg.controller.trusted_peers == ["198.51.100.1/32", "2001:db8::/64"]
+
+    # Blank or comma-only values omit the env override so /data/config.yaml still works.
+    assert "KEYSTONE_CONTROLLER_TRUSTED_PEERS" not in app_environment({
+        "controller_ip": CONSOLE_IP,
+        "trusted_peers": " , ",
+    })
+    with pytest.raises(ValueError, match="trusted_peers"):
+        app_environment({"controller_ip": CONSOLE_IP, "trusted_peers": "0.0.0.0/0"})
+
+
+def test_cli_wrapper_loads_runtime_env_or_options_and_preserves_overrides(tmp_path, monkeypatch):
+    runtime_env = tmp_path / "keystone-ha-env.json"
+    options_file = tmp_path / "options.json"
+    options_file.write_text(
+        json.dumps({"controller_ip": CONSOLE_IP, "ai_port": True}),
+        encoding="utf-8",
+    )
+
+    # Without a runtime env file, CLI falls back to /data/options.json.
+    loaded = load_cli_environment(runtime_env_path=runtime_env, options_path=options_file)
+    assert loaded["KEYSTONE_CONTROLLER_HOST"] == CONSOLE_IP
+    assert loaded["KEYSTONE_AIPORT_ENABLED"] == "true"
+
+    # Once written at boot, the runtime env file takes precedence (and includes Ingress port).
+    write_runtime_env(
+        loaded | {"KEYSTONE_WEB_PORT": str(INGRESS_PORT)},
+        path=runtime_env,
+    )
+    assert stat.S_IMODE(runtime_env.stat().st_mode) in (0o600, 0o640)
+    assert load_cli_environment(runtime_env_path=runtime_env, options_path=options_file)[
+        "KEYSTONE_WEB_PORT"
+    ] == str(INGRESS_PORT)
+
+    # Explicit base_env overrides take precedence, and /app/ha-bin is stripped from PATH.
+    calls = []
+    run_cli(
+        ["announce", "--port", "54321"],
+        runtime_env_path=runtime_env,
+        options_path=options_file,
+        base_env={
+            "PATH": "/app/ha-bin:/usr/local/bin:/usr/bin",
+            "KEYSTONE_CONTROLLER_HOST": "198.51.100.10",
+            "KEYSTONE_STATE_DIR": "/data/state",
+        },
+        execvpe=lambda exe, argv, env: calls.append((exe, argv, env)),
+        euid=10001,
+    )
+    assert len(calls) == 1
+    exe, argv, merged = calls[0]
+    assert exe.endswith("keystone")
+    assert argv[1:] == ["announce", "--port", "54321"]
+    assert merged["KEYSTONE_CONTROLLER_HOST"] == "198.51.100.10"
+    assert merged["KEYSTONE_AIPORT_ENABLED"] == "true"
+    assert merged["KEYSTONE_WEB_PORT"] == str(INGRESS_PORT)
+    assert merged["PATH"] == "/usr/local/bin:/usr/bin"
+
+    # Running as root drops privileges to the keystone user via setpriv.
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        lambda name: SimpleNamespace(pw_name="keystone", pw_gid=10001, pw_dir="/data/state")
+        if name == "keystone"
+        else None,
+    )
+    root_calls = []
+    run_cli(
+        ["announce", "--port", "54321"],
+        runtime_env_path=runtime_env,
+        options_path=options_file,
+        base_env={"PATH": "/app/ha-bin:/usr/local/bin", "HOME": "/root", "KEYSTONE_STATE_DIR": "/data/state"},
+        execvpe=lambda exe, argv, env: root_calls.append((exe, argv, env)),
+        euid=0,
+        device_patterns=(str(tmp_path / "no-dri" / "renderD*"),),
+    )
+    assert len(root_calls) == 1
+    exe, argv, merged = root_calls[0]
+    assert exe == "setpriv"
+    assert argv[:5] == ["setpriv", "--reuid=keystone", "--regid=keystone", "--init-groups", "--"]
+    assert argv[5:] == ["/usr/local/bin/keystone", "announce", "--port", "54321"]
+    assert merged["HOME"] == "/data/state"
+    assert merged["KEYSTONE_CONTROLLER_HOST"] == CONSOLE_IP
+    assert merged["PATH"] == "/usr/local/bin"
+
+    # When GPU character devices exist, root privilege drop preserves their numeric GIDs.
+    dri = tmp_path / "dri"
+    dri.mkdir()
+    (dri / "renderD129").touch()  # Regular files are ignored.
+    (dri / "renderD128").symlink_to("/dev/null")
+    dev_gid = os.stat("/dev/null").st_gid
+    monkeypatch.setattr(os, "getgrouplist", lambda user, gid: [10001, 44])
+    gpu_calls = []
+    run_cli(
+        ["doctor"],
+        runtime_env_path=runtime_env,
+        options_path=options_file,
+        base_env={"PATH": "/app/ha-bin:/usr/local/bin", "KEYSTONE_STATE_DIR": "/data/state"},
+        execvpe=lambda exe, argv, env: gpu_calls.append((exe, argv, env)),
+        euid=0,
+        device_patterns=(str(dri / "renderD*"),),
+    )
+    expected_groups = ",".join(str(g) for g in sorted({10001, 44, dev_gid}))
+    assert gpu_calls[0][1][:5] == [
+        "setpriv",
+        "--reuid=keystone",
+        "--regid=keystone",
+        f"--groups={expected_groups}",
+        "--",
+    ]
+
+
+def test_cli_wrapper_handles_missing_files(tmp_path):
+    missing_env = tmp_path / "missing-env.json"
+    missing_opts = tmp_path / "missing-options.json"
+    assert load_cli_environment(runtime_env_path=missing_env, options_path=missing_opts) == {}
+
+    # Unreadable options.json produces a clear error instead of a traceback.
+    locked = tmp_path / "locked.json"
+    locked.write_text("{}", encoding="utf-8")
+    os.chmod(locked, 0o000)
+    try:
+        if os.geteuid() != 0:
+            with pytest.raises(SystemExit, match="start Keystone first"):
+                load_cli_environment(runtime_env_path=missing_env, options_path=locked)
+    finally:
+        os.chmod(locked, 0o600)

@@ -178,6 +178,38 @@ def test_stationary_plate_filter_anchors_position_until_a_plate_moves():
     assert plate_filter.filter_plates("gate", [moved], now=3) == ([], [moved])
 
 
+def test_stationary_plate_filter_reports_return_to_original_position():
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, None)
+    moved = dataclasses.replace(parked, box_norm=(0.66, 0.56, 0.86, 0.73))
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [moved], now=1) == ([moved], [])
+    assert plate_filter.filter_plates("gate", [parked], now=2) == ([parked], [])
+
+
+def test_stationary_plate_filter_reports_return_after_the_spelling_changes():
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, None)
+    moved = dataclasses.replace(_plate("ABC123X", 0.95, None), box_norm=(0.66, 0.56, 0.86, 0.73))
+    returned = _plate("ABC123X", 0.95, None)
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [moved], now=1) == ([moved], [])
+    assert plate_filter.filter_plates("gate", [returned], now=2) == ([returned], [])
+
+
+def test_stationary_plate_filter_keeps_near_identical_parked_neighbors():
+    plate_filter = StationaryPlateFilter(60)
+    left = _plate("ABC1234", 0.95, None)
+    right = dataclasses.replace(_plate("ABC1235", 0.95, None), box_norm=(0.66, 0.56, 0.86, 0.73))
+    plates = [left, right]
+
+    assert plate_filter.filter_plates("gate", plates, now=0) == (plates, [])
+    for now in range(1, 4):
+        assert plate_filter.filter_plates("gate", plates, now=now) == ([], plates)
+
+
 @pytest.mark.parametrize(
     "original,new_box",
     [
@@ -203,6 +235,56 @@ def test_stationary_plate_filter_keeps_cameras_and_plate_text_separate():
     assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
     assert plate_filter.filter_plates("alley", [parked], now=1) == ([parked], [])
     assert plate_filter.filter_plates("gate", [parked, visitor], now=2) == ([visitor], [parked])
+
+
+@pytest.mark.parametrize(
+    "text,box,stationary",
+    [
+        ("ABC123X", (0.405, 0.554, 0.601, 0.735), True),
+        ("ABC123X", (0.10, 0.56, 0.30, 0.73), False),
+        ("XYZ9876", (0.4, 0.56, 0.6, 0.73), False),
+    ],
+    ids=["similar_same_position", "similar_far_away", "dissimilar_same_position"],
+)
+def test_stationary_plate_filter_matches_similar_text_by_position(text, box, stationary):
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, None)
+    read = dataclasses.replace(parked, text=text, box_norm=box)
+
+    plate_filter.record_plates("gate", [parked], now=0)
+    assert plate_filter.is_stationary("gate", read, now=1) is stationary
+    assert plate_filter.filter_plates("gate", [read], now=1) == (
+        ([], [read]) if stationary else ([read], [])
+    )
+
+
+def test_stationary_plate_filter_learns_reporter_variants():
+    plate_filter = StationaryPlateFilter(60)
+    first = _plate("LAB1DCE", 0.77, None)
+    plate_filter.record_plates("gate", [first], now=0)
+    distant_spelling = _plate("LAB1CD1", 0.67, None)
+    assert not plate_filter.is_stationary("gate", distant_spelling, now=1)
+    variants = ["LAB1CCE", "LAB1CDE", "LAB1CD1", "LAB1CCE", "LAB1DCE", "LAB1CDE"]
+    for now, text in enumerate(variants, start=1):
+        read = _plate(text, 0.8, None)
+        assert plate_filter.filter_plates("gate", [read], now=now) == ([], [read])
+
+
+@pytest.mark.parametrize(
+    "first,second,stationary",
+    [
+        ("AB", "AC", False),
+        ("ABC12", "ABCX12", True),
+        ("ABCX12", "ABC12", True),
+        ("ABCX13", "ABC12", False),
+        ("ABC1234", "ABX1235", True),
+        ("ABC123456", "ABD124457", False),
+    ],
+)
+def test_stationary_plate_filter_limits_edits_by_shorter_text(first, second, stationary):
+    plate_filter = StationaryPlateFilter(60)
+    plate_filter.record_plates("gate", [_plate(first, 0.8, None)], now=0)
+    assert plate_filter.is_stationary("gate", _plate(second, 0.8, None), now=1) is stationary
 
 
 @pytest.mark.parametrize(("cooldown", "camera", "text"), [(0, "gate", "ABC1234"), (60, " ", "ABC1234"), (60, "gate", "")])
@@ -528,6 +610,87 @@ async def test_analyze_frames_majority_vote_without_lock():
     assert result.frames_scanned == 3
     assert [p.text for p in result.plates] == ["ABC1234"]
     assert result.plates[0].confidence < LPR_LOCK_CONFIDENCE
+
+
+@pytest.mark.parametrize(
+    "second_text,trackers,expected",
+    [
+        ("ARNSRNG", (None, None), ["ARMSRNG"]),
+        ("ARNSRNG", (31, 32), ["ARMSRNG"]),
+        ("XYZ9876", (None, None), ["ARMSRNG", "XYZ9876"]),
+    ],
+    ids=["trackerless_split", "tracker_churn", "occluding_plate"],
+)
+def test_analyze_frames_merges_similar_reads_at_same_position(monkeypatch, second_text, trackers, expected):
+    rec = _ready_recognizer()
+    parked = _plate("ARMSRNG", 0.84, trackers[0])
+    other = dataclasses.replace(
+        _plate(second_text, 0.76, trackers[1]), box_norm=(0.405, 0.56, 0.605, 0.73)
+    )
+    reads = iter([[parked], [other]])
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
+    roi = (0.2, 0.2, 0.8, 0.9)
+    frames = [(None, b"frame", [(tid, roi)] if tid is not None else []) for tid in trackers]
+
+    plates = rec.analyze_frames_sync(frames).plates
+
+    assert [p.text for p in plates] == expected
+    if len(expected) == 1:
+        assert plates[0].observed_boxes == (parked.box_norm, other.box_norm)
+
+
+def test_analyze_frames_merged_trackers_use_only_best_read_from_each_frame(monkeypatch):
+    rec = _ready_recognizer()
+    duplicate = _plate("ARMSRNG", 0.83, 31)
+    best = _plate("ARNSRNG", 0.86, 32)
+    next_read = _plate("ARMSRNG", 0.84, 31)
+    reads = iter([[duplicate, best], [next_read]])
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
+    roi = (0.2, 0.2, 0.8, 0.9)
+    frames = [(None, b"frame", [(31, roi), (32, roi)]), (None, b"frame", [(31, roi)])]
+
+    plates = rec.analyze_frames_sync(frames).plates
+
+    expected = lpr_mod.aggregate_plate_reads([best, next_read], rec.plate_formats)
+    boxes = (duplicate.box_norm, next_read.box_norm, best.box_norm)
+    assert plates == [dataclasses.replace(expected, observed_boxes=boxes)]
+
+
+def test_merged_spellings_keep_every_read_position_for_the_stationary_filter(monkeypatch):
+    rec = _ready_recognizer()
+    plate_filter = StationaryPlateFilter(60)
+    anchor = dataclasses.replace(_plate("ABC1234", 0.9, None), box_norm=(0.38, 0.56, 0.58, 0.73))
+    plate_filter.record_plates("gate", [anchor], now=0)
+    near = dataclasses.replace(_plate("ABC1234", 0.86, None), box_norm=(0.40, 0.56, 0.60, 0.73))
+    drifted = dataclasses.replace(_plate("ABX1235", 0.80, None), box_norm=(0.44, 0.56, 0.64, 0.73))
+    reads = iter([[near], [drifted]])
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
+
+    plates = rec.analyze_frames_sync([(None, b"frame", []), (None, b"frame", [])]).plates
+
+    # The outvoted spelling's box is past the anchor, so the plate counts as moved.
+    assert [p.text for p in plates] == ["ABC1234"]
+    assert plates[0].observed_boxes == (near.box_norm, drifted.box_norm)
+    assert plate_filter.filter_plates("gate", plates, now=1) == (plates, [])
+
+
+def test_analyze_frames_keeps_a_track_with_an_outvoted_far_read_separate(monkeypatch):
+    rec = _ready_recognizer()
+    parked = _plate("ARMSRNG", 0.8, 1)
+    passing = [
+        dataclasses.replace(_plate("ARMSRNG", 0.8, 2), box_norm=(0.41, 0.56, 0.61, 0.73)),
+        dataclasses.replace(_plate("ARMSRNG", 0.8, 2), box_norm=(0.39, 0.56, 0.59, 0.73)),
+        dataclasses.replace(_plate("ARMSRNGX", 0.7, 2), box_norm=(0.70, 0.56, 0.90, 0.73)),
+    ]
+    reads = iter([[parked], *([read] for read in passing)])
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
+    roi = (0.2, 0.2, 0.95, 0.9)
+    frames = [(None, b"frame", [(1, roi)])] + [(None, b"frame", [(2, roi)])] * 3
+
+    plates = rec.analyze_frames_sync(frames).plates
+
+    # Track 2's vote leaves its far read out of observed_boxes, but that read still shows it moved.
+    assert sorted(p.vehicle_tracker_id for p in plates) == [1, 2]
 
 
 def test_collect_vehicle_regions_and_timestamp_selection():
@@ -935,14 +1098,15 @@ async def test_suppressed_stationary_plate_blocks_cross_camera_vehicle_propagati
 
 
 @pytest.mark.parametrize("first_succeeds", [True, False], ids=["first_delivered", "first_failed"])
+@pytest.mark.parametrize("second_text", ["ABC1234", "ABC123X"], ids=["exact_plate", "similar_plate"])
 async def test_concurrent_jobs_coordinate_stationary_plate_suppression(
-    tmp_path: Path, lpr_callback_server, first_succeeds: bool,
+    tmp_path: Path, lpr_callback_server, first_succeeds: bool, second_text: str,
 ):
     import asyncio
 
     parked = _plate("ABC1234", 0.93, 12345)
     url, received = lpr_callback_server
-    worker, _fake, vision = _lpr_worker(tmp_path / str(first_succeeds), [parked])
+    worker, fake, vision = _lpr_worker(tmp_path / str(first_succeeds), [parked])
     worker.config.vision.max_concurrency = 2
     worker._vlm_gate = type(worker._vlm_gate)(2)
 
@@ -970,14 +1134,17 @@ async def test_concurrent_jobs_coordinate_stationary_plate_suppression(
             worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", first, first_url, 0.0, first_deadline))
         )
         await first_in_vlm.wait()
+        fake.plates = [dataclasses.replace(parked, text=second_text)]
         t2 = asyncio.create_task(
             worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", second, url, 0.0, 1e12))
         )
-        await asyncio.sleep(0.05)
-        # Job 2 must wait for Job 1's in-flight plate claim before invoking the VLM.
-        assert len(vision.calls) == 0
-        release_first_vlm.set()
-        await asyncio.gather(t1, t2)
+        try:
+            await asyncio.sleep(0.05)
+            # Job 2 must wait for Job 1's in-flight plate claim before invoking the VLM.
+            assert len(vision.calls) == 0
+        finally:
+            release_first_vlm.set()
+            await asyncio.gather(t1, t2)
 
     if first_succeeds:
         assert [set(item["parts"]) for item in received] == [{"ram", "lpr", "920001"}, {"ram"}]
@@ -989,7 +1156,12 @@ async def test_concurrent_jobs_coordinate_stationary_plate_suppression(
     else:
         assert [set(item["parts"]) for item in received] == [{"ram", "lpr", "920001"}]
         assert vision.calls[1]["people"] == []
-        assert vision.calls[1]["vehicles"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+        expected = (
+            "Colin's Tesla (vehicle identified by license plate ABC1234)"
+            if second_text == "ABC1234"
+            else f"the vehicle with license plate {second_text} (read by license plate recognition)"
+        )
+        assert vision.calls[1]["vehicles"] == [expected]
         assert worker.status()["lprUploads"] == 1
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -258,6 +259,26 @@ def test_fetch_peer_certificate_explains_network_failure(
     assert exc_info.value.__cause__ is failure
 
 
+def test_fetch_peer_certificate_sets_tls12_floor(monkeypatch):
+    """Debian's python3 leaves the TLS floor to the OpenSSL policy, so set it explicitly (#305)."""
+    contexts = []
+    default_new = ssl.SSLContext.__new__
+
+    def floorless_new(cls, *args, **kwargs):
+        ctx = default_new(cls, *args, **kwargs)
+        ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED  # how Debian's build starts
+        contexts.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(ssl.SSLContext, "__new__", floorless_new)
+    monkeypatch.setattr(socket, "create_connection", Mock(side_effect=ConnectionRefusedError()))
+
+    with pytest.raises(tls.PeerCertificateError):
+        tls.fetch_peer_certificate_der("192.0.2.10", 7442)
+
+    assert [ctx.minimum_version for ctx in contexts] == [ssl.TLSVersion.TLSv1_2]
+
+
 @pytest.mark.parametrize("error_type", [TimeoutError, ConnectionRefusedError])
 async def test_startup_explains_control_certificate_failure(
     tmp_path, monkeypatch, caplog, error_type
@@ -351,14 +372,14 @@ def run_postgres_script(tmp_path):
             check=False,
         )
 
-    return run, hba
+    return run, hba, config
 
 
 @pytest.mark.parametrize(
     ("script", "success_code"), [("aio-entrypoint.sh", 71), ("init-protect-ssl.sh", 0)]
 )
 def test_docker_trusted_peer_rules(run_postgres_script, script, success_code):
-    run, hba = run_postgres_script
+    run, hba, _ = run_postgres_script
     result = run(script, "198.51.100.1, , 198.51.100.7/28, [2001:db8::1], ::ffff:192.0.2.129/121")
     assert result.returncode == success_code, result.stderr
     rules = [line.split() for line in hba.read_text().splitlines() if line.startswith("hostssl ")]
@@ -376,8 +397,38 @@ def test_docker_trusted_peer_rules(run_postgres_script, script, success_code):
     assert hba.read_text().count("hostssl ") == 1
 
 
+def test_aio_entrypoint_reads_trusted_peers_from_config_yaml_and_env_overrides(run_postgres_script):
+    run, hba, config = run_postgres_script
+    config.write_text(
+        yaml.safe_dump({"controller": {"trusted_peers": ["198.51.100.1", "2001:db8::/64"]}}),
+        encoding="utf-8",
+    )
+    result = run("aio-entrypoint.sh", "")
+    assert result.returncode == 71, result.stderr
+    rules = [line.split() for line in hba.read_text().splitlines() if line.startswith("hostssl ")]
+    assert rules == [
+        ["hostssl", "unifi-protect", "unifi-protect", cidr, "scram-sha-256"]
+        for cidr in ["192.0.2.10/32", "198.51.100.1/32", "2001:db8::/64"]
+    ]
+
+    # Non-empty env (matching load_config) overrides config.yaml, including clearing it.
+    assert run("aio-entrypoint.sh", " , ").returncode == 71
+    assert hba.read_text().count("hostssl ") == 1
+
+    # Invalid YAML trusted_peers fails before modifying pg_hba.conf.
+    hba.write_text("# existing pg_hba.conf\n")
+    config.write_text(
+        yaml.safe_dump({"controller": {"trusted_peers": [INJECTED_PEER]}}),
+        encoding="utf-8",
+    )
+    bad = run("aio-entrypoint.sh", "")
+    assert bad.returncode == 1
+    assert "controller.trusted_peers: invalid entry" in bad.stderr
+    assert hba.read_text() == "# existing pg_hba.conf\n"
+
+
 def test_postgres_entrypoint_passes_server_args_after_validation(run_postgres_script):
-    run, _ = run_postgres_script
+    run, _, _ = run_postgres_script
     result = run("postgres-entrypoint.sh", "198.51.100.1", "postgres", "-c", "port=5432")
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["postgres", "-c", "port=5432"]
@@ -388,7 +439,7 @@ def test_postgres_entrypoint_passes_server_args_after_validation(run_postgres_sc
 )
 @pytest.mark.parametrize("invalid", [INJECTED_PEER, "192.0.2.999", "2001:db8::1/129", "::/0"])
 def test_docker_rejects_invalid_trusted_peers_before_writing(run_postgres_script, script, invalid):
-    run, hba = run_postgres_script
+    run, hba, _ = run_postgres_script
     result = run(script, f"198.51.100.1, {invalid}", "postgres")
     assert result.returncode == 1
     assert not result.stdout

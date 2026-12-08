@@ -82,7 +82,7 @@ if [ ! -f "$KEYSTONE_CONFIG" ]; then
 fi
 
 if ! $external_postgres; then
-  trusted_peer_rules=$(python3 -I -m keystone.peer_networks)
+  trusted_peer_rules=$(python3 -I -m keystone.peer_networks --config "$KEYSTONE_CONFIG")
   install -d -m 0700 -o postgres -g postgres "$PGDATA"
   install -d -m 0755 -o postgres -g postgres "$SOCKET_DIR"
 

@@ -125,6 +125,7 @@ def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -
     """Connect over TLS without HTTP requests and return the peer leaf DER bytes."""
     endpoint = format_endpoint(host, port)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     try:

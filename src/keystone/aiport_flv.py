@@ -85,14 +85,14 @@ async def terminate_process(
     with contextlib.suppress(ProcessLookupError):
         proc.terminate()
     try:
-        await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=timeout))
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError):
         pass
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         with contextlib.suppress(TimeoutError, asyncio.CancelledError, ProcessLookupError):
-            await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=2.0))
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
 def _amf0_key(name: str) -> bytes:
@@ -466,6 +466,8 @@ class LocalFlvSubscription:
         self.initialized = False
         self.closed = False
         self.source_ended = False
+        self.overflowed = False  # The decoder fell behind and its queue filled up.
+        self.live = False  # The relay sent tags after the cached bootstrap.
         self.camera_clock: CameraClock | None = None
 
     def push(self, data: bytes) -> None:
@@ -476,6 +478,7 @@ class LocalFlvSubscription:
                 "Local FLV subscriber for %s fell behind (%d tags, %d bytes queued); closing it",
                 self._relay.device_id, self._queue.qsize(), self._queued_bytes,
             )
+            self.overflowed = True
             self.close(source_ended=True)
             return
         self._queue.put_nowait(data)
@@ -673,6 +676,7 @@ class FlvStreamRelay:
             if subscription.tag_type != tag_type:
                 continue
             if subscription.initialized:
+                subscription.live = True
                 subscription.push(standard_wire)
             else:
                 # The updated GOP or AAC configuration already includes this tag.

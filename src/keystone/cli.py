@@ -39,6 +39,21 @@ def _setup_logging(level: str) -> None:
     )
 
 
+def _load_cli_config(
+    path: str | Path | None, *, log_level: str | None = None, report_env: bool = False,
+) -> Config:
+    yaml_warnings: list[str] = []
+    env_messages: list[tuple[int, str]] = []
+    cfg = load_config(path, yaml_warnings=yaml_warnings, env_messages=env_messages if report_env else None)
+    _setup_logging(log_level or cfg.log_level)
+    config_log = logging.getLogger("keystone.config")
+    for message in yaml_warnings:
+        config_log.warning("%s", message)
+    for level, message in env_messages:
+        config_log.log(level, "%s", message)
+    return cfg
+
+
 async def _run_daemon(config: Config) -> None:
     runtime = KeystoneRuntime(config)
     # Only the daemon exits on GPU loss (its supervisor restarts it); tools and tests don't.
@@ -64,8 +79,7 @@ async def _run_daemon(config: Config) -> None:
 
 
 def _cmd_trust(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    _setup_logging(cfg.log_level)
+    cfg = _load_cli_config(args.config)
     channels = [
         ("control", cfg.controller.control_port, args.control_fingerprint or cfg.controller.control_fingerprint),
     ]
@@ -208,8 +222,7 @@ def _cmd_faces(args: argparse.Namespace) -> int:
 
     from .face import FaceRecognizer, load_image
 
-    cfg = load_config(args.config)
-    _setup_logging("WARNING" if args.faces_cmd == "test" and args.json else cfg.log_level)
+    cfg = _load_cli_config(args.config, log_level="WARNING" if args.faces_cmd == "test" and args.json else None)
     recognizer = FaceRecognizer(cfg.faces, acceleration=cfg.acceleration)
     recognizer.analyzer.prepare_sync()
     if args.faces_cmd in ("list", "sync"):
@@ -507,11 +520,10 @@ def _read_persisted_device_state(state_dir: Path, configured_mac: str) -> tuple[
 def _cmd_announce(args: argparse.Namespace) -> int:
     config_path = macos_cli.default_config_path(args.config)
     try:
-        cfg = load_config(config_path)
+        cfg = _load_cli_config(config_path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"announce: {exc}", file=sys.stderr)
         return 1
-    _setup_logging(cfg.log_level)
 
     host = (args.host or cfg.controller.host or "").strip()
     if not host:
@@ -714,12 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "faces":
         return _cmd_faces(args)
     if args.subcommand == "run":
-        env_messages: list[tuple[int, str]] = []
-        cfg = load_config(args.config, env_messages=env_messages)
-        _setup_logging(cfg.log_level)
-        config_log = logging.getLogger("keystone.config")
-        for level, message in env_messages:
-            config_log.log(level, "%s", message)
+        cfg = _load_cli_config(args.config, report_env=True)
         asyncio.run(_run_daemon(cfg))
         return 0
     return 1

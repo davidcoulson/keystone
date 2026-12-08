@@ -37,6 +37,25 @@ def test_intel_install_script_syntax():
     subprocess.run(["sh", "-n", ROOT / "docker/install-intel.sh"], check=True)
 
 
+def test_intel_install_script_drivers_only_mode():
+    script = ROOT / "docker/install-intel.sh"
+    bad = subprocess.run(["sh", script, "--unknown"], capture_output=True, text=True, check=False)
+    assert bad.returncode == 2
+    assert "--drivers-only" in bad.stderr
+
+    contents = script.read_text(encoding="utf-8")
+    before_branch, sep, docker_tail = contents.partition('if [ "$drivers_only" -eq 1 ]; then\n')
+    assert sep
+    drivers_only_block, exit_sep, remainder = docker_tail.partition("\n    exit 0\nfi\n")
+    assert exit_sep
+    assert "intel-media-va-driver ocl-icd-libopencl1 libva-drm2 libze1" in before_branch
+    assert "apt-get install" in drivers_only_block
+    assert "rm -rf /var/lib/apt/lists/*" not in drivers_only_block
+    assert "pip " not in drivers_only_block
+    assert "rm -rf /var/lib/apt/lists/*" in remainder
+    assert "pip uninstall -y onnxruntime" in remainder
+
+
 @pytest.mark.parametrize("variant", ["intel", "cuda"])
 def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     workflow = yaml.load((ROOT / ".github/workflows/docker.yml").read_text(), Loader=yaml.BaseLoader)

@@ -593,6 +593,9 @@ def test_doctor_checks_the_external_postgres_server(tmp_path, monkeypatch):
     monkeypatch.setenv("KEYSTONE_POSTGRES_HOST", "postgres.example.invalid")
     monkeypatch.setenv("KEYSTONE_POSTGRES_PASSWORD", TEST_PG_PASSWORD)
     monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", "192.0.2.10")
+    broken_inherited = tmp_path / "broken-inherited.yaml"
+    broken_inherited.write_text("controller: [\n", encoding="utf-8")
+    monkeypatch.setenv("KEYSTONE_CONFIG", str(broken_inherited))
     for var in ("PGPASSWORD", "KEYSTONE_POSTGRES_USER", "KEYSTONE_POSTGRES_PORT"):
         monkeypatch.setenv(var, "")  # Restored on teardown, including PGPASSWORD set by doctor.
         monkeypatch.delenv(var)

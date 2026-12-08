@@ -1,15 +1,28 @@
 """Pass Supervisor options to the Keystone all-in-one entrypoint."""
 
+import glob
+import grp
 import http.client
 import json
 import os
+import pwd
 import socket
+import stat
 import sys
+import tempfile
+from collections.abc import Mapping
+from contextlib import suppress
 from ipaddress import AddressValueError, IPv4Address
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from keystone.peer_networks import normalize_trusted_peers
+
 OPTIONS_PATH = Path("/data/options.json")
+RUNTIME_ENV_PATH = Path("/run/keystone-ha-env.json")
+HA_BIN_DIR = "/app/ha-bin"
+REAL_KEYSTONE = "/usr/local/bin/keystone"
+_GPU_DEVICE_PATTERNS = ("/dev/dri/renderD*", "/dev/dri/card*", "/dev/kfd")
 BALANCED_MEMORY_ENV = {
     "KEYSTONE_EMBEDDINGS_QUANTIZATION": "int8",
     "KEYSTONE_EMBEDDINGS_THREADS": "2",
@@ -103,6 +116,14 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     if embeddings_model == "laion-vit-l-14":
         env["KEYSTONE_EMBEDDINGS_QUANTIZATION"] = "fp32"
     env["KEYSTONE_CONTROLLER_HOST"] = str(address)
+    raw_trusted = option("trusted_peers")
+    if raw_trusted:
+        try:
+            trusted_peers = normalize_trusted_peers(raw_trusted)
+        except ValueError as exc:
+            raise ValueError(f"trusted_peers: {exc}") from None
+        if trusted_peers:
+            env["KEYSTONE_CONTROLLER_TRUSTED_PEERS"] = ",".join(trusted_peers)
     provider = option("vision_provider") or "ollama"
     url = option("vision_base_url")
     model = option("vision_model")
@@ -146,17 +167,151 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     return env
 
 
-def main() -> None:
+def _strip_ha_bin(path_value: str) -> str:
+    return os.pathsep.join(
+        entry for entry in path_value.split(os.pathsep) if entry.rstrip("/") != HA_BIN_DIR
+    )
+
+
+def write_runtime_env(env: Mapping[str, str], path: Path = RUNTIME_ENV_PATH) -> None:
+    """Persist the resolved Supervisor options on /run for keystone CLI invocations."""
+    temp: Path | None = None
     try:
-        options = json.loads(OPTIONS_PATH.read_text(encoding="utf-8"))
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=f".{path.name}.", dir=path.parent, delete=False
+        ) as handle:
+            temp = Path(handle.name)
+            if os.geteuid() == 0:
+                with suppress(KeyError, OSError):
+                    os.fchown(handle.fileno(), 0, grp.getgrnam("keystone").gr_gid)
+                    os.fchmod(handle.fileno(), 0o640)
+            json.dump(dict(env), handle)
+        temp.replace(path)
+    except OSError as exc:
+        if temp is not None:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+        print(f"Could not write Home Assistant CLI environment to {path}: {exc}", file=sys.stderr)
+
+
+def _load_options_env(options_path: Path, *, allow_missing: bool) -> dict[str, str]:
+    try:
+        options = json.loads(options_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if allow_missing:
+            return {}
+        raise SystemExit(f"Could not read Supervisor app options from {options_path}.") from None
+    except PermissionError:
+        if allow_missing:
+            raise SystemExit(
+                f"Could not read {options_path}; start Keystone first or run docker exec without -u."
+            ) from None
+        raise SystemExit(f"Could not read Supervisor app options from {options_path}.") from None
     except (OSError, ValueError):
-        raise SystemExit("Could not read Supervisor app options from /data/options.json.") from None
+        raise SystemExit(f"Could not read Supervisor app options from {options_path}.") from None
+    if not isinstance(options, dict):
+        raise SystemExit(f"Could not read Supervisor app options from {options_path}.")
     try:
-        env = app_environment(options)
+        return app_environment(options)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 
-    os.execvpe("tini", ["tini", "--", "/app/docker/aio-entrypoint.sh"], os.environ | env | dashboard_environment())
+
+def load_cli_environment(
+    runtime_env_path: Path = RUNTIME_ENV_PATH,
+    options_path: Path = OPTIONS_PATH,
+) -> dict[str, str]:
+    """Load the app's Supervisor environment for CLI subcommands run via docker exec."""
+    try:
+        raw = json.loads(runtime_env_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        print(f"Warning: ignoring unreadable {runtime_env_path} ({exc}).", file=sys.stderr)
+    else:
+        if isinstance(raw, dict) and all(
+            isinstance(key, str) and isinstance(value, str) for key, value in raw.items()
+        ):
+            return raw
+    return _load_options_env(options_path, allow_missing=True)
+
+
+def _keystone_setpriv_group_arg(
+    pw: pwd.struct_passwd,
+    *,
+    device_patterns: tuple[str, ...] = _GPU_DEVICE_PATTERNS,
+) -> str:
+    """Mirror aio-entrypoint.sh's GPU device group discovery for the keystone user."""
+    gpu_gids: set[int] = set()
+    for pattern in device_patterns:
+        for path in glob.glob(pattern):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode):
+                gpu_gids.add(st.st_gid)
+    if not gpu_gids:
+        return "--init-groups"
+    gids = gpu_gids | set(os.getgrouplist(pw.pw_name, pw.pw_gid))
+    return f"--groups={','.join(str(gid) for gid in sorted(gids))}"
+
+
+def run_cli(
+    args: list[str],
+    *,
+    runtime_env_path: Path = RUNTIME_ENV_PATH,
+    options_path: Path = OPTIONS_PATH,
+    base_env: Mapping[str, str] | None = None,
+    execvpe=os.execvpe,
+    euid: int | None = None,
+    device_patterns: tuple[str, ...] = _GPU_DEVICE_PATTERNS,
+) -> None:
+    """Run the real keystone CLI with Home Assistant options and as the keystone user."""
+    ha_env = load_cli_environment(runtime_env_path=runtime_env_path, options_path=options_path)
+    merged = ha_env | dict(os.environ if base_env is None else base_env)
+    if "PATH" in merged:
+        merged["PATH"] = _strip_ha_bin(merged["PATH"])
+    effective_uid = os.geteuid() if euid is None else euid
+    if effective_uid == 0:
+        try:
+            pw = pwd.getpwnam("keystone")
+        except KeyError:
+            pw = None
+        if pw is not None:
+            merged["HOME"] = merged.get("KEYSTONE_STATE_DIR") or pw.pw_dir
+            group_arg = _keystone_setpriv_group_arg(pw, device_patterns=device_patterns)
+            execvpe(
+                "setpriv",
+                [
+                    "setpriv",
+                    "--reuid=keystone",
+                    "--regid=keystone",
+                    group_arg,
+                    "--",
+                    REAL_KEYSTONE,
+                    *args,
+                ],
+                merged,
+            )
+            return
+    execvpe(REAL_KEYSTONE, [REAL_KEYSTONE, *args], merged)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args and args[0] == "--cli":
+        run_cli(args[1:])
+        return
+
+    with suppress(OSError):
+        RUNTIME_ENV_PATH.unlink()
+    runtime_env = _load_options_env(OPTIONS_PATH, allow_missing=False) | dashboard_environment()
+    write_runtime_env(runtime_env)
+    launch_env = dict(os.environ) | runtime_env
+    if "PATH" in launch_env:
+        launch_env["PATH"] = _strip_ha_bin(launch_env["PATH"])
+    os.execvpe("tini", ["tini", "--", "/app/docker/aio-entrypoint.sh"], launch_env)
 
 
 if __name__ == "__main__":

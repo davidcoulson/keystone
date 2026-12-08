@@ -672,7 +672,7 @@ write_if_changed() { cat >"$1"; }
         driver_install, *actions = actions
         assert driver_install == (
             "apt-get install -y -qq --no-install-recommends "
-            "intel-media-va-driver intel-opencl-icd ocl-icd-libopencl1 libva-drm2"
+            "intel-media-va-driver intel-opencl-icd ocl-icd-libopencl1 libva-drm2 libze1"
         )
     if expected != "cuda" and "onnxruntime-gpu" in preinstalled:
         prep, uninstall, *actions = actions
@@ -745,6 +745,85 @@ write_if_changed() { cat >"$1"; }
         acceleration = load_config(config_path).acceleration
         assert acceleration.ffmpeg_hwaccel == "auto"
         assert acceleration.provider == ("cuda" if expected == "cuda" else "auto")
+
+
+@pytest.mark.parametrize(
+    ("installed_pkgs", "supports_drivers_only", "driver_script_rc"),
+    [
+        pytest.param("", True, 0, id="trixie-fresh"),
+        pytest.param("intel-opencl-icd libze-intel-gpu1", True, 0, id="trixie-already-installed"),
+        pytest.param("", False, 0, id="trixie-older-ref"),
+        pytest.param("", True, 1, id="trixie-driver-script-fails"),
+    ],
+)
+def test_install_intel_drivers_uses_release_debs_when_apt_lacks_opencl(
+    tmp_path, installed_pkgs, supports_drivers_only, driver_script_rc
+):
+    src_dir = tmp_path / "src"
+    driver_script = src_dir / "docker/install-intel.sh"
+    driver_script.parent.mkdir(parents=True)
+    driver_script.write_text(
+        "#!/bin/sh\n# --drivers-only\n" if supports_drivers_only else "#!/bin/sh\necho old\n",
+        encoding="utf-8",
+    )
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { echo "Linux x86_64"; }
+apt-cache() {
+    case "$2" in
+        intel-opencl-icd | libze-intel-gpu1) echo "  Candidate: (none)" ;;
+        *) echo "  Candidate: 1" ;;
+    esac
+}
+dpkg-query() {
+    local pkg=${@: -1}
+    case " $INSTALLED_PKGS " in
+        *" $pkg "*) echo "install ok installed" ;;
+        *) return 1 ;;
+    esac
+}
+sh() {
+    printf 'sh %s\n' "$*" >>"$TRACE"
+    return "$DRIVER_SCRIPT_RC"
+}
+apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
+install_intel_drivers
+'''],
+        env={
+            **os.environ,
+            "SRC_DIR": str(src_dir),
+            "TRACE": str(trace),
+            "INSTALLED_PKGS": installed_pkgs,
+            "DRIVER_SCRIPT_RC": str(driver_script_rc),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    actions = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
+    if driver_script_rc != 0:
+        assert result.returncode != 0
+        assert actions == [f"sh {driver_script} --drivers-only"]
+        assert "Could not install Intel GPU compute drivers" in result.stderr
+    elif installed_pkgs:
+        assert result.returncode == 0, result.stderr
+        assert actions == [
+            "apt-get install -y -qq --no-install-recommends "
+            "intel-media-va-driver ocl-icd-libopencl1 libva-drm2 libze1"
+        ]
+        assert "is unavailable" not in result.stderr
+    elif supports_drivers_only:
+        assert result.returncode == 0, result.stderr
+        assert actions == [f"sh {driver_script} --drivers-only"]
+    else:
+        assert result.returncode == 0, result.stderr
+        assert actions == [
+            "apt-get install -y -qq --no-install-recommends "
+            "intel-media-va-driver ocl-icd-libopencl1 libva-drm2 libze1"
+        ]
+        assert "does not support --drivers-only" in result.stderr
+        assert "KEYSTONE_REF=main" in result.stderr
 
 
 def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
@@ -1810,6 +1889,59 @@ def test_install_post_start_summary_reflects_config(tmp_path, provider):
     assert "Legacy Camera Enhancement" not in result_custom.stdout
     assert "Basic Object Recognition" not in result_custom.stdout
     assert "http://192.0.2.50:8088 (exposed on LAN without login)" in result_custom.stdout
+
+
+@pytest.mark.parametrize(
+    ("devices", "expected_label"),
+    [
+        ((("CPU", "Intel Core i3-12100"), ("GPU", "Intel UHD Graphics 730")), "OpenVINO: available (CPU, GPU)"),
+        ((("CPU", "Intel Core i3-12100"),), "OpenVINO: available (CPU)"),
+        (None, "OpenVINO: available,"),
+    ],
+)
+def test_install_post_start_summary_reports_openvino_devices(tmp_path, devices, expected_label):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    marker = '\nenv -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<\'PY\'\n'
+    _, start, tail = installer.partition(marker)
+    assert start
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        f'controller:\n  host: "{CONTROLLER}"\n'
+        'device:\n  advertise_ip: "192.0.2.11"\n'
+        "vision:\n  provider: disabled\n",
+        encoding="utf-8",
+    )
+    stub_pkg = tmp_path / "stub_site"
+    stub_pkg.mkdir()
+    (stub_pkg / "sitecustomize.py").write_text(
+        "from keystone import ort_runtime\n"
+        "ort_runtime.openvino_available = lambda: True\n"
+        f"ort_runtime.probe_openvino_devices = lambda: {devices!r}\n",
+        encoding="utf-8",
+    )
+    fake_venv = tmp_path / "venv"
+    wrapper = fake_venv / "bin/python"
+    wrapper.parent.mkdir(parents=True)
+    python_path = os.pathsep.join((str(stub_pkg), str(REPO / "src")))
+    wrapper.write_text(
+        f"#!/bin/sh\nPYTHONPATH={shlex.quote(python_path)} exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f"{start}{tail}"],
+        env={
+            **os.environ,
+            "VENV": str(fake_venv),
+            "CONFIG": str(config_path),
+            "ip": "192.0.2.50",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert expected_label in result.stdout
 
 
 @pytest.mark.parametrize(

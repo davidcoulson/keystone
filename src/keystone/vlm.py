@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -17,11 +19,21 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
+from .taxonomy import (
+    AMBIGUOUS_VEHICLE_MAKES,
+    PROTECT_VEHICLE_MAKES,
+    VEHICLE_MAKE_SHORT_NAMES,
+    VEHICLE_TYPE_WORDS,
+)
+from .text_utils import contains_token_sequence, fold_accents, tokenize_words
 
 if TYPE_CHECKING:
     from .vlm_openvino import OpenVinoCaptioner
 
 LOG = logging.getLogger(__name__)
+
+_WORD_OR_STOP_RE = re.compile(r"[A-Za-z]+|[.!?]")
+_UNAMBIGUOUS_VEHICLE_MAKES = PROTECT_VEHICLE_MAKES - AMBIGUOUS_VEHICLE_MAKES
 
 VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
 VISION_MULTIMODAL_CONTENT_ORDERS = ("text-first", "image-first")
@@ -62,7 +74,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "(driving past, turning in, pulling out, walking, parked). Only say parked if stationary across frames or unmistakable.\n"
     "Use layout hints for direction and related sightings to carry over details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "State only clearly visible details — vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
+    "State only clearly visible details — vehicles: color, make only if badged, carrier (UPS, FedEx, Amazon, USPS), body type (no guessed models); "
     "people: clothing, accessories, action; animals: species, color.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
@@ -266,8 +278,77 @@ def _strip_think_and_fences(text: str) -> str:
     return _FENCE_RE.sub("", _THINK_RE.sub("", text).strip()).strip()
 
 
-def parse_vision_output(raw_text: str) -> VisionResult:
-    """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
+def _ground_vehicle_makes(
+    description: str, tags: list[str], attrs: dict[str, str], subjects: list[str] | None
+) -> tuple[list[str], dict[str, str]]:
+    """Drop vehicle makes the English description doesn't name, from tags and ``vehicle_make``.
+
+    Small models fill tags and vehicle_make with plausible brands for unbadged cars
+    (a "ford" tag on "A blue car drives past"). The sentence is the model's committed claim.
+    """
+    words = _make_words(description)
+    named = set(words)
+    tag_words = [set(_make_words(tag)) for tag in tags]
+    vehicle_seen = (
+        "vehicle" in (subjects or ())
+        or any(key.startswith("vehicle_") and key != "vehicle_make" for key in attrs)
+        or not VEHICLE_TYPE_WORDS.isdisjoint(named.union(*tag_words))
+    )
+    without_make = {k: v for k, v in attrs.items() if k != "vehicle_make"}
+    if not vehicle_seen:  # "ram" on a sheep is not a make, and vehicle_make can't vouch for itself.
+        return [
+            tag for tag, ws in zip(tags, tag_words, strict=True) if ws & _UNAMBIGUOUS_VEHICLE_MAKES <= named
+        ], without_make
+    # A shared body type ("Ford SUV" on "silver SUV") is no support.
+    make = _without_types(_make_words(attrs.get("vehicle_make", "")))
+    if known := set(make) & PROTECT_VEHICLE_MAKES:
+        # A known make must itself be named, and an ambiguous one as a name: "a Jaguar", not "a jaguar".
+        supported = known <= named and known & AMBIGUOUS_VEHICLE_MAKES <= _proper_nouns(description)
+    else:  # An unlisted make must be named in full: "Great Wall", not a brick wall.
+        supported = contains_token_sequence(_without_types(words), make)
+    if not supported:
+        attrs = without_make
+    # A rejected unlisted make takes its tags too: "great wall" is not one Protect tags.
+    unnamed = set() if supported or known else set(make) - named
+    return [
+        tag
+        for tag, ws in zip(tags, tag_words, strict=True)
+        if ws & PROTECT_VEHICLE_MAKES <= named and ws.isdisjoint(unnamed)
+    ], attrs
+
+
+def _make_words(text: str) -> list[str]:
+    """Words of ``text``, accents folded and make aliases spelled out ("Chevy" is "chevrolet").
+
+    Protect writes two-word makes as one ("landrover"), so those pairs are added joined.
+    """
+    words = [VEHICLE_MAKE_SHORT_NAMES.get(word, word) for word in tokenize_words(fold_accents(text))]
+    return words + [a + b for a, b in pairwise(words) if a + b in PROTECT_VEHICLE_MAKES]
+
+
+def _proper_nouns(text: str) -> set[str]:
+    """Words ``text`` capitalizes mid-sentence, lowercased: "jaguar" in "A Jaguar parks", not "Jaguar parks"."""
+    nouns: set[str] = set()
+    sentence_start = True
+    for token in _WORD_OR_STOP_RE.findall(fold_accents(text)):
+        if token in ".!?":
+            sentence_start = True
+            continue
+        if not sentence_start and token[0].isupper():
+            nouns.add(token.lower())
+        sentence_start = False
+    return nouns
+
+
+def _without_types(words: list[str]) -> list[str]:
+    return [word for word in words if word not in VEHICLE_TYPE_WORDS]
+
+
+def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -> VisionResult:
+    """Parse structured JSON from VLM output, tolerating fenced JSON or plain text.
+
+    Vehicle makes are checked against the description only when it is English.
+    """
     raw = (raw_text or "").strip()
     if not raw:
         raise ValueError("Vision model returned empty output")
@@ -362,6 +443,8 @@ def parse_vision_output(raw_text: str) -> VisionResult:
         norm_interaction = raw_interaction.strip().lower()
         if norm_interaction in _VEHICLE_INTERACTION_SET:
             vehicle_interaction = norm_interaction
+    if desc and description_is_english:
+        tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
     return VisionResult(
@@ -490,6 +573,23 @@ def _openai_chat_urls(base_url: str) -> tuple[str, str | None]:
 
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
+
+
+async def _post_with_retry(
+    session: aiohttp.ClientSession, url: str, payload: dict[str, Any], headers: dict[str, str] | None
+) -> aiohttp.ClientResponse:
+    """Send a vision POST, retrying once if the connection drops before response headers."""
+    try:
+        return await session.post(url, json=payload, headers=headers)
+    except aiohttp.ClientConnectorError:
+        raise
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
+        # aiohttp error messages can include the full URL or partial response headers.
+        error = type(exc).__name__
+        if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
+            error += f": {os.strerror(exc.errno)}"
+        LOG.warning("Transient vision POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
+    return await session.post(url, json=payload, headers=headers)
 
 
 class VisionClient:
@@ -701,7 +801,9 @@ class VisionClient:
         else:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
 
-        return parse_vision_output(raw_text)
+        return parse_vision_output(
+            raw_text, description_is_english=not self.config.localized_description_language
+        )
 
     async def _call_ollama(
         self,
@@ -834,7 +936,7 @@ class VisionClient:
         self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
+        async with await _post_with_retry(session, url, payload, headers) as resp:
             self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
@@ -856,7 +958,7 @@ class VisionClient:
         first_404: str | None = None
         fixes: list[str] = []
         while True:
-            async with session.post(url, json=payload, headers=headers) as resp:
+            async with await _post_with_retry(session, url, payload, headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     data = await resp.json()

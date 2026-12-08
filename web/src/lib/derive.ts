@@ -697,6 +697,8 @@ export function deriveServices(
 
   // Virtual AI Port X
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const stalledNames = paired.filter((cam) => cam?.analyzerStalled)
+    .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
@@ -728,7 +730,9 @@ export function deriveServices(
     ...(!ap.enabled
       ? { tone: "off" as const, state: "Off" }
       : ap.connected
-        ? { tone: "ok" as const, state: "Online" }
+        ? stalledNames.length
+          ? { tone: "warn" as const, state: "No analyzed frames" }
+          : { tone: "ok" as const, state: "Online" }
         : ap.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Ready to adopt" }),
@@ -738,6 +742,10 @@ export function deriveServices(
     rows: ap.enabled ? [{ label: "MAC", value: str(ap.mac) || "—" }] : [],
     stats: ap.enabled ? apStats : undefined,
     disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
+    notice: ap.enabled && stalledNames.length
+      ? `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`
+      : undefined,
+    noticeLabel: "Camera analysis",
     error: errorText(ap.lastError),
     raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),
   }

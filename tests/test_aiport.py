@@ -1452,6 +1452,38 @@ async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(t
     assert proc.returncode is not None
 
 
+@pytest.mark.parametrize("wait_to_cancel", [1, 2], ids=["sigterm", "sigkill"])
+async def test_terminate_process_cancels_pending_wait(wait_to_cancel):
+    waiting = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+    proc = Mock(spec=asyncio.subprocess.Process, returncode=None)
+
+    async def wait():
+        if proc.wait.await_count == wait_to_cancel:
+            waiting.set()
+            return await pending
+        if proc.wait.await_count == 1:
+            await asyncio.get_running_loop().create_future()  # Let SIGTERM time out.
+        proc.returncode = -9
+        return proc.returncode
+
+    proc.wait = AsyncMock(side_effect=wait)
+    timeout = 1.0 if wait_to_cancel == 1 else 0.01
+    caller = asyncio.create_task(aiport_flv.terminate_process(proc, timeout=timeout))
+
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        caller.cancel()
+        await asyncio.wait_for(caller, timeout=1)
+        assert pending.cancelled()
+        assert proc.wait.await_count == 2
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+    finally:
+        if not pending.done():
+            pending.set_result(-9)
+
+
 def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
     import struct
 
@@ -1510,6 +1542,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
             [
                 f"#!{sys.executable}",
                 "import sys, time",
+                "assert sys.argv[sys.argv.index('-c:v') + 1] == 'copy'",
+                "assert '-hwaccel' not in sys.argv and '-vaapi_device' not in sys.argv",
                 f"meta = {build_flv_tag(0x12, meta_body, 0, extended=False)!r}",
                 f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
                 f"aac = {build_flv_tag(0x08, aac_seq, 0, extended=False)!r}",
@@ -2080,6 +2114,27 @@ def _analyzer_camera(tmp_path, lpr=None, *, device_id="GATE", camera_motion_even
     cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
     svc._cameras[cam.device_id] = cam
     return svc, cam
+
+
+async def test_analyzer_status_warns_after_three_minutes_without_a_frame(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.stream_requested_at = 100.0
+    now = 279.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
+    assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
+    now += 1
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+
+    cam.frames_analyzed = 1
+    cam.latest_frame_at = now
+    assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
+    now += 180
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+    # An interrupted replacement can leave this flag set on an active pairing.
+    cam.stopping_pipelines = True
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+    await svc._retire_camera(cam.device_id)
+    assert svc.status()["pairedCameras"] == []
 
 
 @pytest.mark.parametrize("enabled_in_protect", [True, False])
@@ -3460,6 +3515,76 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
     assert "videotoolbox" in launch.await_args_list[0].args
     assert "-hwaccel" not in launch.await_args_list[1].args
     assert cam.hwaccel_disabled
+
+
+@pytest.mark.parametrize(
+    ("decoder", "falls_back"),
+    [
+        ("overflow", True),  # Hung decoder: never reads its input, so the relay queue fills.
+        ("live_timeout", True),  # Live video keeps arriving but the decoder never outputs a frame.
+        ("relay_restart", False),  # The upstream restarted; no fault with hardware decode.
+        ("cached_gop_timeout", False),  # Only the cached GOP arrived; the camera's video may have stalled.
+    ],
+)
+async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
+    tmp_path, monkeypatch, caplog, decoder, falls_back
+):
+    """#306: a hung VA-API decoder on the shared relay used to retry VA-API forever."""
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport.sys, "platform", "linux")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    live_tag = aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 33, extended=False)
+
+    def cache_gop():
+        relay._avc_sequence = b"\x17\x00" + bytes(8)
+        relay._gop = [(0, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), 0))]
+
+    cache_gop()
+    hw = []
+
+    async def fake_exec(*args, **_kwargs):
+        hw.append(args[args.index("-hwaccel") + 1] if "-hwaccel" in args else None)
+        if len(hw) > 3:
+            svc._cameras.clear()
+            raise OSError("test finished")
+        assert args[args.index("-i") + 1] == "pipe:0"
+        (sub,) = relay._local_subscribers
+        assert sub.initialized  # Bootstrapped with the relay's cached GOP.
+
+        async def read(_n):
+            if decoder == "overflow":
+                while not sub.closed:
+                    relay._publish_local(9, live_tag)
+            elif decoder == "live_timeout":
+                relay._publish_local(9, live_tag)
+            elif decoder == "relay_restart":
+                relay._reset_local_media()
+                cache_gop()  # The restarted upstream caches a new GOP.
+                return b""
+            raise TimeoutError
+
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        stdin = SimpleNamespace(
+            write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None
+        )
+        return SimpleNamespace(
+            stdin=stdin, stdout=SimpleNamespace(read=read), stderr=stderr,
+            returncode=0 if decoder == "relay_restart" else -9, wait=AsyncMock(return_value=0),
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+
+    assert hw == ["vaapi"] * 3 + [None if falls_back else "vaapi"]
+    assert cam.hwaccel_disabled is falls_back
+    disabled = f"disabling VA-API for {cam.device_id} after it produced no frames from the camera stream"
+    assert (disabled in caplog.text) is falls_back
+    assert "interrupted ()" not in caplog.text
 
 
 @pytest.mark.parametrize("alternate_works", [True, False])

@@ -259,6 +259,7 @@ class PairedCameraState:
     basic_motion: BasicMotionDelivery = field(default_factory=BasicMotionDelivery)
     basic_policy_since_ms: int = 0
     tracker: SmartDetectTracker | None = None
+    stream_requested_at: float = field(default_factory=time.monotonic)
     latest_frame: bytes = b""
     latest_frame_at: float = 0.0  # monotonic seconds when the analyzer stored latest_frame
     snapshot_frames: AnalyzerSnapshotFrames | None = None  # running analyzer's snapshot_max_width output
@@ -345,6 +346,7 @@ class MotionDecoderSchedule:
 FACE_SCAN_INTERVAL_S = 1.5
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
+ANALYZER_STALL_SECONDS = 180
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
@@ -865,6 +867,7 @@ class AiPortService:
         }
 
     def status(self) -> dict[str, Any]:
+        now = time.monotonic()
         return {
             "enabled": True,
             "hostname": self.config.aiport.hostname,
@@ -908,6 +911,9 @@ class AiPortService:
                     "inputs": self._camera_inputs(cam),
                     "bytesSent": sum(r.bytes_sent for r in (cam.relay, *cam.source_relays.values()) if r),
                     "framesAnalyzed": cam.frames_analyzed,
+                    "analyzerStalled": (
+                        now - (cam.latest_frame_at or cam.stream_requested_at) >= ANALYZER_STALL_SECONDS
+                    ),
                     "eventsEmitted": cam.events_emitted,
                     "detectorFrames": cam.detector_frames,
                     "motionSource": "camera" if cam.current_motion_level is not None else "frames",
@@ -2069,6 +2075,7 @@ class AiPortService:
             cam.latest_frame = b""
             cam.latest_frame_at = 0.0
             cam.motion_video = None
+            cam.stream_requested_at = time.monotonic()
             cam.stopping_pipelines = False
         await self._cancel_discovery(cam)
         # Profiles belong to the URL they were discovered for; an unchanged ONVIF URL keeps
@@ -4106,7 +4113,7 @@ class AiPortService:
                 if camera_clock is not None and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
-                    details = redact_credentials(failure)
+                    details = redact_credentials(failure) or type(exc).__name__
                 LOG.warning(
                     "AI Port analyzer for %s interrupted (%s)", cam.device_id, details
                 )
@@ -4167,9 +4174,16 @@ class AiPortService:
                 raise asyncio.CancelledError
             if self._cameras.get(cam.device_id) is not cam:
                 break
-            if local is not None and local.source_ended:
-                # An upstream restart or queue overflow ends this decoder's input.
-                # Neither implies a fault with hardware decode or the local clock sampler.
+            # The relay fed this hardware decoder, which produced no frame: it fell behind until
+            # its queue overflowed, or it timed out while live video kept arriving. Either way the
+            # network is fine. A cached GOP alone does not count: the camera's video may have stalled.
+            decoder_stalled = bool(
+                hwaccel and frames_this_run == 0 and local is not None
+                and (local.overflowed or (network_timeout and local.live))
+            )
+            if local is not None and local.source_ended and not decoder_stalled:
+                # An upstream restart, or a decoder that fell behind after producing frames, ends
+                # this decoder's input. Neither implies a fault with hardware decode or the clock.
                 zero_frame_failures = 0
                 continue
             if park:
@@ -4194,7 +4208,7 @@ class AiPortService:
                 continue
             # VideoToolbox may log errors without exiting, leaving stdout stalled.
             stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
-            if hwaccel and not network_error and (local_error or stalled_hardware):
+            if hwaccel and (decoder_stalled or (not network_error and (local_error or stalled_hardware))):
                 # FFmpeg cannot negotiate a download format from the VideoToolbox surface.
                 # Try the other bit depth once before giving up on hardware decode.
                 if (
@@ -4212,10 +4226,11 @@ class AiPortService:
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0
                     LOG.warning(
-                        "AI Port analyzer disabling %s for %s after ffmpeg failure (rc=%s)",
+                        "AI Port analyzer disabling %s for %s after %s; using software decode",
                         "VA-API" if hwaccel == "vaapi" else "VideoToolbox",
                         cam.device_id,
-                        rc,
+                        "it produced no frames from the camera stream" if decoder_stalled
+                        else f"ffmpeg failure (rc={rc})",
                     )
                     continue
             else:

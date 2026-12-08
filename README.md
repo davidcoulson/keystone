@@ -58,10 +58,10 @@ Pick the install method that matches your setup. Every method sets up both Keyst
 [![Open Keystone in Home Assistant](https://my.home-assistant.io/badges/supervisor_app.svg)](https://my.home-assistant.io/redirect/supervisor_app/?app=b38078ff_keystone&repository_url=https%3A%2F%2Fgithub.com%2FseeARMS%2Fkeystone)
 
 1. Open Keystone with the badge and confirm adding the app repository if prompted. You can also add `https://github.com/seeARMS/keystone` under **Settings → Apps → Install app → ⋮ → Repositories**.
-2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Review the [feature switches and model terms](home-assistant/keystone/DOCS.md#feature-switches), then save and start the app.
-3. In **UniFi Protect → UniFi Devices**, adopt the **AI Key** at your Home Assistant host's LAN address and follow the [Find Anything setup](#after-adopting-in-protect).
+2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Review the [feature switches and model terms](home-assistant/keystone/DOCS.md#feature-switches); on a **Home Assistant Green** or other 4 GB ARM host, switch **Memory profile** to `lite` and turn off unused features first ([Home Assistant Green setup](home-assistant/keystone/DOCS.md#home-assistant-green-and-4-gb-arm-hosts)). Save and start the app.
+3. In **UniFi Protect → UniFi Devices**, adopt the **AI Key** at your Home Assistant host's LAN address (or follow [Adopting across VLANs](home-assistant/keystone/DOCS.md#adopting-across-vlans) if Protect is on another VLAN), then follow the [Find Anything setup](#after-adopting-in-protect).
 
-Install updates from **Settings → Apps → Keystone**. Home Assistant keeps Keystone's settings, adoption state and search database across updates. See the [app documentation](home-assistant/keystone/DOCS.md) for hardware sizing, port conflicts and troubleshooting.
+Install updates from **Settings → Apps → Keystone**. Home Assistant keeps Keystone's settings, adoption state and search database across updates. See the [app documentation](home-assistant/keystone/DOCS.md) for sizing, advanced `/data/config.yaml` settings, port conflicts and troubleshooting.
 
 If you use **Home Assistant Container**, run Keystone alongside it with [Docker Compose](#docker-compose).
 
@@ -145,7 +145,7 @@ Enter your Protect controller's IP and an optional vision server URL (leave it b
 
 </details>
 
-On x86-64 Linux, both installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU during interactive setup. Current Intel compute-runtime packages target recent Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc); older Intel integrated GPUs (such as Gen 9 / 9.5 UHD 630 on Skylake through Comet Lake) are not supported by current compute-runtime releases and may fail or crash under OpenVINO unless a compatible legacy OpenCL driver is installed — use `KEYSTONE_ACCEL=cpu` there. Set `KEYSTONE_ACCEL=auto` before running either installer to use detection in an unattended install, or `KEYSTONE_ACCEL=intel` (`openvino` is an alias) to request the Intel runtime explicitly. New unattended installs use CPU packages when the variable is unset.
+On x86-64 Linux, both installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU during interactive setup. On Debian 13 (including Proxmox LXC), where APT does not ship `intel-opencl-icd` or `libze-intel-gpu1`, `install.sh` installs Intel's verified `compute-runtime` and graphics compiler `.deb` packages (including the legacy1 drivers for Gen 8/9/11, matching the `-intel` Docker image). On systems where an older Intel integrated GPU (such as Gen 9 / 9.5 UHD 630 on Skylake through Comet Lake) fails or crashes under OpenVINO, use `KEYSTONE_ACCEL=cpu`. Set `KEYSTONE_ACCEL=auto` before running either installer to use detection in an unattended install, or `KEYSTONE_ACCEL=intel` (`openvino` is an alias) to request the Intel runtime explicitly. New unattended installs use CPU packages when the variable is unset.
 
 For native CUDA installs and upgrades, use the installer from `main`. It selects the newest Keystone release by default. On Linux x86-64 or ARM64, set `KEYSTONE_ACCEL=cuda` to install the same pinned CUDA packages as the Docker images. This requires a CUDA 13.0-compatible NVIDIA driver and GPU access for the `keystone` service user. The installer sets the service's library path and selects CUDA in new configurations. When switching an existing installation, set `provider: cuda` under `acceleration` in `/etc/keystone/config.yaml` and restart the service. [Current native installer](https://github.com/seeARMS/keystone/blob/main/scripts/install.sh)
 
@@ -263,6 +263,8 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 
 After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `sudo launchctl kickstart -k system/com.seearms.keystone` for a macOS system LaunchDaemon, `brew services restart keystone` for a Homebrew user service, or restart the Unraid container). For system LaunchDaemons, rerun `install-daemons` with your original flags if AI Port settings changed. Protect picks up newly enabled features automatically — no re-adoption needed.
 
+Keystone ignores unknown YAML settings and warns about them at startup. Each warning identifies the setting by its full dotted key, such as `acceleration.ffmpeg_transcod`.
+
 > **Protect 7.4+ (`Basic Understanding`):** UniFi Protect 7.4 combined **Object Indexing**, **AI Summary**, and **Speech to Text** into a single **Settings → Intelligence → Basic Understanding** (*"Basic Object Recognition"*) card — there are no separate AI Summary or Speech-to-Text toggles. On a fresh adoption, **Basic Understanding** can appear **On (All)** even though **AI Summary** and **Speech to Text** are still off underneath (Protect will not send `speechToText` jobs until Speech to Text is enabled). To turn all three on for all supported cameras, toggle **Basic Understanding** **Off**, then back **On**, and click **Apply Changes** — or switch it to **Selected Only** to reveal and toggle the individual **Object Indexing**, **Speech to Text**, and **AI Summary** icons per camera.
 >
 > **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error. In Protect's event player, click the **NeXT AI Summary** sparkle icon in the player toolbar to open saved event descriptions (it starts collapsed until clicked once). Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
@@ -359,7 +361,7 @@ aiport:
   enabled: true
 ```
 
-Set the camera's main stream to **H.264 (AVC)** before pairing. The virtual AI Port requires H.264 for live view and recordings. If a camera only sends H.265 (HEVC) and `acceleration.ffmpeg_hwaccel` is `auto` or `vaapi` with a usable VA-API render node, Keystone re-encodes the stream to H.264 on the GPU automatically. Otherwise detections can still work while Protect receives no video from the relay. Change the encoding on the camera or in the ONVIF bridge that provides the stream.
+The virtual AI Port requires H.264 (AVC) for live view and recordings. Keystone relays native H.264 without re-encoding. For H.265 (HEVC) cameras, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). If transcoding is unavailable or fails, detections can still work through direct RTSP analysis while Protect receives no video from the relay.
 
 **Channel streams.** Protect pairs an ONVIF camera with one stream URL. Keystone asks that camera for its other H.264 streams over ONVIF (WS-Discovery to the stream host, then `GetProfiles` / `GetStreamUri`). Discovery runs in the background after pairing and works only with devices that answer `GetProfiles` without authentication. Many retail cameras require WS-Security credentials and keep the behaviour below. ONVIF bridges such as go2rtc or cam-onvif usually answer. High always carries the paired stream. Medium and Low each get the largest stream that fits them (up to 1280×720 and 640×360). So Medium uses a 640×360 stream when the camera has nothing between that and 1280×720, and both use the camera's smallest stream when none fits. Keystone reports each stream's real size and frame rate to Protect and on the dashboard. Each stream is copied, never transcoded. If discovery fails, or none of the camera's profiles matches the paired URL, every channel carries the paired stream as before, advertised at the nominal Medium and Low sizes. Cameras paired through Protect's own restream (older UniFi cameras) skip discovery.
 
@@ -423,6 +425,8 @@ Verification uses the AI Key's image-capable CLIP embedder. AI-Port-only install
 
 To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`. Leave the setting empty to use the frame-read clock. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the frame-read clock when it cannot calibrate.
 
+**ONVIF sub-stream relay (on by default).** For paired ONVIF cameras, Keystone queries the camera's ONVIF Media service to find a lower-resolution H.264 sub-stream for Protect's `video2` (Medium/live grid) and `video3` (Low) channels while keeping `video1` (High/recording) and local AI analysis on the full main stream. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay. Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable sub-stream discovery on single-session Wi-Fi cameras.
+
 To show Protect names alongside MAC addresses, open **Integrations** in your console's Protect app and create an API key with read access to the paired cameras. For the standalone Compose template, set `KEYSTONE_CONTROLLER_API_KEY` in its `.env` and recreate the container. Deployments that load a `config.yaml` can also set `controller.api_key` there. Keystone refreshes the local Protect camera list every five minutes over HTTPS on TCP `443`. It pins the console's certificate on first use by default. To verify the certificate on the first connection too, set `KEYSTONE_CONTROLLER_API_FINGERPRINT` to its independently verified SHA-256 fingerprint. If your deployment loads a `config.yaml`, an explicit name in its `cameras:` section takes precedence. Cameras without a known name display their MAC address.
 
 </details>
@@ -457,7 +461,7 @@ Restart Keystone, then enable **Legacy Camera Enhancement → License Plate Reco
 
 If the dashboard's **License plates** card shows **Off in Protect**, Protect has turned off License Plate Recognition for the AI Key and plates won't appear in Protect. On G4/G5 cameras, check **Legacy Camera Enhancement → License Plate Recognition**. On Protect 7.4, **On Detect Only** may be insufficient. Turn on **All Motion** for at least one camera. Keystone logs a warning when Protect reports that License Plate Recognition is off.
 
-On the AI Key, repeat reads of a plate in the same position on the same camera are excluded from Protect uploads and caption identities. Each repeat refreshes the one-hour cooldown. A plate is reported again when it moves or the cooldown expires. Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds. Set it to `0` to disable suppression.
+On the AI Key, exact and near-identical reads at the same position on the same camera count as the same plate. Repeat reads are excluded from Protect uploads and caption identities and refresh the one-hour cooldown. A plate is reported again when it moves or the cooldown expires. Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds. Set it to `0` to disable suppression.
 
 Plate reads are checked against the plate formats in `lpr.plate_formats` or `KEYSTONE_LPR_PLATE_FORMATS` (`us` by default; `de` is also available, for example `[us, de]`). When a read doesn't fit, one look-alike character such as `0`/`O`, `1`/`I` or `8`/`B` is swapped if other reads or the OCR's alternatives support it. A format applies only to plates the OCR assigns to its country. The German format is complete, so a read that no German plate can have is also fixed without that support when the OCR is confident the plate is German. Reads that are legal plates stay as read: `BA0345` to `BA0789` are valid short-term or red plates (`03` to `07`), so an O misread as 0 there is not corrected.
 
@@ -617,17 +621,17 @@ pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
 pip install 'openvino-genai>=2026.2.0'
 ```
 
-Configure inference and video decode under `acceleration` in `config.yaml`.
+Configure inference and video acceleration under `acceleration` in `config.yaml`.
 
 ```yaml
 acceleration:
   enabled: true                  # Set false for CPU inference and software video decode
   provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
-  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
+  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode)
 ```
 
-Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. To install the feature before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](#proxmox-lxc-debian-or-ubuntu).
+Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding and disable hardware transcoding. The default is `true`, which allows the configured providers to be used when available. To install the feature before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](#proxmox-lxc-debian-or-ubuntu).
 
 If OpenVINO fails to initialize, Keystone logs a warning and falls back to CPU automatically. When OpenVINO finds no GPU or NPU for an `AUTO` device, models run on ONNX Runtime's CPU provider. `openvino_device: CPU` runs them on OpenVINO's CPU plugin instead, which can use several GB more memory. Active providers show up on the status dashboard and in `/api/status`.
 
@@ -641,6 +645,43 @@ At AI Port startup, Keystone warns and uses software decode if an explicitly req
 - **Automatic recovery:** If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`), after 3 device-lost errors within 2 minutes Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended. A manual restart (`systemctl restart keystone` / `docker compose restart`) clears that history and retries the GPU. Tune or disable with `acceleration.restart_on_gpu_loss`, `gpu_loss_max_restarts`, and `gpu_loss_window_minutes` (set `restart_on_gpu_loss: false` if running without a process supervisor).
 
 </details>
+
+### AI Port VA-API transcoding
+
+`acceleration.ffmpeg_transcode` controls the H.264 encoder used when the AI Port relay cannot pass through a camera's video.
+
+| Mode | Relay behavior |
+| --- | --- |
+| `auto` (default) | Use VA-API for both decoding and encoding when `ffmpeg_hwaccel` is `auto` or `vaapi` and the configured render node is accessible. |
+| `none` | Disable the relay's automatic transcoding. |
+| `vaapi` | Use VA-API encoding when the configured render node is accessible. The relay uses VA-API decoding with `ffmpeg_hwaccel: auto` or `vaapi`, and software decoding with `none` or `videotoolbox`. |
+
+The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pass the render device through and give Keystone read and write access. The source resolution must fit the encoder's limits. For example, an Intel UHD P630 driver may cap the encode width at 4096 pixels.
+
+`ffmpeg_transcode_rc_mode: bitrate` keeps the default 8 Mbps target and 12 Mbps maximum. For older Intel GPUs whose drivers only offer constant quantization parameter (CQP) rate control, use `cqp`. Set `ffmpeg_transcode_qp` to an integer from 1 to 51 (default 26). Lower values generally preserve more detail and produce larger recordings. With CQP, bandwidth and storage use vary with scene complexity.
+
+For an older Intel GPU with unstable HEVC decoding, the following configuration uses software decoding, VA-API encoding, and OpenVINO GPU inference. Software HEVC decoding increases CPU use, especially with high-resolution streams or several cameras.
+
+```yaml
+acceleration:
+  provider: openvino
+  openvino_device: GPU
+  ffmpeg_hwaccel: none
+  ffmpeg_transcode: vaapi
+  ffmpeg_transcode_rc_mode: cqp
+  ffmpeg_transcode_qp: 26
+```
+
+For Docker, including Unraid, set the equivalent variables or update the mounted `config.yaml`.
+
+```dotenv
+KEYSTONE_ACCEL_PROVIDER=openvino
+KEYSTONE_ACCEL_OPENVINO_DEVICE=GPU
+KEYSTONE_ACCEL_FFMPEG_HWACCEL=none
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE=vaapi
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE=cqp
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP=26
+```
 
 ### NVIDIA CUDA with Docker Compose
 
@@ -760,6 +801,8 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 
 ## Under the hood (Technical details)
 
+See [Dutch](docs/dutch-search.md), [French](docs/french-search.md) and [German](docs/german-search.md) Find Anything search for language setup and examples.
+
 ### Architecture & protocol compatibility
 
 - **AI Key (`UP-AI-KEY`, `0xa5f0`)**: Advertises via Ubiquiti UDP `10001` discovery, serves `/api/info`, `/api/adopt`, and `/api/readopt` over HTTPS (`:8080`), authenticates to Protect via mTLS with pinned controller SHA-256 certificates, handles UCP4 control commands (`:7442`), and syncs rotated passwords to PostgreSQL (`unifi-protect` role) for Protect 7.3+ `isSearchHost` vector search. Keystone intentionally stays in **Basic Understanding** (`supportDeepMode: false`, `supportVlm: false`, `aiMode: "basic"`, legacy dispatch without `aiSched`): Protect 7.4+'s **Deep Understanding** mode is restricted to internal Ubiquiti accounts and replaces `recognizeKeyFrames`/CLIP search with a separate session-describe pipeline.
@@ -778,7 +821,7 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 - **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy. To limit who can open it, list client IPs or CIDRs in `web.allowed_clients` (or comma-separated in `KEYSTONE_WEB_ALLOWED_CLIENTS`); other clients get `403` everywhere except `/healthz`. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. The Home Assistant app uses this to serve the dashboard only through Ingress. The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
 - **TLS pinning**: Controller control/media (`:7442`/`:7444`), search (`:7443`), and encrypted FLV relays enforce exact leaf SHA-256 pins (TOFU by default, or pre-verified via `keystone trust --pin --control-fingerprint ...`).
 - **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Protect rotates credentials on adoption, after which Keystone rejects factory credentials. Password verification runs off the event loop with per-IP backoff.
-- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. `install.sh`, `keystone macos setup`, and `keystone-aio` also allow these sources in `pg_hba.conf`. For other PostgreSQL setups, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
+- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. `install.sh`, `keystone macos setup`, and `keystone-aio` (including the Home Assistant app) also apply `controller.trusted_peers` / `KEYSTONE_CONTROLLER_TRUSTED_PEERS` to PostgreSQL access rules. For other PostgreSQL setups, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
 
 ### Required network ports (for segmented VLANs)
 
@@ -803,17 +846,41 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 UniFi Protect only populates an unadopted AI Key's IP address from UDP `10001` discovery (connections on `:7442` before adoption are rejected before Protect stores the IP). **On a separate VLAN, nothing will appear in the Protect UI until discovery reaches Protect** using one of the two options below. Discovery is only needed **once** for initial adoption — afterward, Keystone reconnects across VLANs over TCP (`:7442`/`:7443`/`:7444`) permanently.
 
 1. **UDP `10001` broadcast/multicast relay (automatic):** Relay UDP `10001` (`233.89.188.1` / broadcast) between Protect's VLAN and Keystone's VLAN (for example with `udp-broadcast-relay-redux`). Keystone replies unicast to Protect's ephemeral source port.
-2. **Unicast announce (no relay needed):** Find `unifi-protect`'s current ephemeral UDP discovery port on your Protect console (`ss -ulpn | grep unifi-protect`), allow UDP from Keystone → Protect on that port, and send a discovery packet while Keystone is running:
+2. **Unicast announce (no relay needed):** SSH into your Protect console and run `ss -ulpn | grep unifi-protect` to find `unifi-protect`'s current ephemeral UDP discovery port (the non-loopback UDP port in the local address column, e.g. `*:54321` → `54321`; this port changes if `unifi-protect` restarts). Allow UDP from Keystone → Protect on that port, and send a discovery packet while Keystone is running:
 
 ```bash
-keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
-# or in Docker:
+# Docker Compose (prefix with sudo on TrueNAS SCALE)
 docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# Unraid (keystone-aio)
+docker exec -u keystone Keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# Home Assistant OS (including HA Green) — in Advanced SSH & Web Terminal with Protection mode off
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+docker exec "$container" keystone announce --port <PROTECT_UDP_PORT>
+
+# Linux / Proxmox LXC (systemd)
+KEYSTONE_STATE_DIR=/var/lib/keystone /opt/keystone/venv/bin/keystone announce -c /etc/keystone/config.yaml --port <PROTECT_UDP_PORT>
+
+# macOS Homebrew
+keystone announce -c "$(brew --prefix)/etc/keystone/config.yaml" --port <PROTECT_UDP_PORT>
+
+# Manual Python install
+keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
 ```
 
-You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once all enabled targets are adopted. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
+Check that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port. On **Home Assistant OS** (including HA Green), `keystone` is not installed in the Home Assistant terminal shell — see the [Home Assistant OS cross-VLAN walkthrough](home-assistant/keystone/DOCS.md#adopting-across-vlans) for step-by-step instructions (including the extra `-e` flags needed on app `0.1.10` and earlier).
 
-**When the Protect console is also the router for Keystone's VLAN** (for example a UDM or UCG), Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keep `controller.host` set to Protect's address and add the console's VLAN address to `controller.trusted_peers` (Keystone logs it as `Rejected /api/adopt from unauthorized peer <IP>`). PostgreSQL needs the same address, or Find Anything returns nothing while adoption and captions work. Rerun `install.sh` or `keystone macos setup`, or restart `keystone-aio`, after changing it.
+Alternatively, instead of running `keystone announce`, add `discovery_controller_port` under `device:` in your `config.yaml` (`./config.yaml` for Docker Compose, `/etc/keystone/config.yaml` for Linux/Proxmox LXC, `$(brew --prefix)/etc/keystone/config.yaml` for macOS Homebrew, `/mnt/user/appdata/keystone/config.yaml` for Unraid, or [`/data/config.yaml` in the Home Assistant app](home-assistant/keystone/DOCS.md#advanced-settings)) — or set `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT=<PROTECT_UDP_PORT>` in a container's environment — and restart Keystone:
+
+```yaml
+device:
+  discovery_controller_port: 54321  # replace with your Protect UDP port; remove after adopting
+```
+
+Keystone sends periodic unicast discovery packets while unadopted and stops automatically once all enabled targets are adopted. In most setups, the one-shot `keystone announce` command above is simpler because it needs no file edits or restart. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
+
+**When the Protect console is also the router for Keystone's VLAN** (for example a UDM or UCG), Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keep `controller.host` set to Protect's address and add the console's VLAN address to `controller.trusted_peers` (or **Trusted peer IPs** in the Home Assistant app's **Configuration** tab; Keystone logs it as `Rejected /api/adopt from unauthorized peer <IP>`). PostgreSQL needs the same address, or Find Anything returns nothing while adoption and captions work. Rerun `install.sh` or `keystone macos setup`, or restart `keystone-aio` / the Home Assistant app, after changing it.
 To allow Keystone to reach Protect on `7442–7444/TCP` across VLANs, add a rule targeting the **Gateway** zone (**LAN Local** on older UniFi setups) alongside any inter-VLAN rules.
 
 ### Kubernetes & dedicated-IP deployments
