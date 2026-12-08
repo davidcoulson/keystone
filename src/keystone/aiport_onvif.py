@@ -15,6 +15,7 @@ import hashlib
 import ipaddress
 import logging
 import os
+import re
 import socket
 import uuid
 import xml.etree.ElementTree as ET
@@ -143,6 +144,55 @@ def security_header(username: str, password: str, clock_offset: timedelta = time
     )
 
 
+_DIGEST_PARAM_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
+
+
+def digest_authorization(
+    challenges: list[str], *, method: str, uri: str, username: str, password: str, nc: int = 1
+) -> str | None:
+    """RFC 7616 Digest Authorization for the first usable WWW-Authenticate challenge (from upstream #294).
+
+    For cameras that refuse WS-Security and want HTTP Digest instead. Basic is never sent over plain HTTP.
+    """
+    for challenge in challenges:
+        if not challenge.strip().lower().startswith("digest "):
+            continue
+        params = {
+            m.group(1).lower(): m.group(2) if m.group(2) is not None else m.group(3)
+            for m in _DIGEST_PARAM_RE.finditer(challenge.strip()[7:])
+        }
+        realm, nonce = params.get("realm"), params.get("nonce")
+        algo = params.get("algorithm", "MD5").upper()
+        hasher = {"MD5": hashlib.md5, "MD5-SESS": hashlib.md5, "SHA-256": hashlib.sha256,
+                  "SHA-256-SESS": hashlib.sha256}.get(algo)
+        if realm is None or nonce is None or hasher is None:
+            continue
+
+        def h(value: str, _hasher=hasher) -> str:
+            return _hasher(value.encode()).hexdigest()
+
+        cnonce = os.urandom(8).hex()
+        ha1 = h(f"{username}:{realm}:{password}")
+        if algo.endswith("-SESS"):
+            ha1 = h(f"{ha1}:{nonce}:{cnonce}")
+        ha2 = h(f"{method}:{uri}")
+        qops = [q.strip() for q in params.get("qop", "").split(",") if q.strip()]
+        if "auth" in qops:
+            response = h(f"{ha1}:{nonce}:{nc:08x}:{cnonce}:auth:{ha2}")
+            qop_part = f', qop=auth, nc={nc:08x}, cnonce="{cnonce}"'
+        elif not qops:
+            response, qop_part = h(f"{ha1}:{nonce}:{ha2}"), ""
+        else:
+            continue
+        opaque = f', opaque="{params["opaque"]}"' if params.get("opaque") else ""
+        algo_part = f", algorithm={algo}" if "algorithm" in params else ""
+        return (
+            f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+            f'uri="{uri}", response="{response}"{qop_part}{opaque}{algo_part}'
+        )
+    return None
+
+
 def parse_device_time(root: ET.Element) -> datetime | None:
     """The UTC time in a GetSystemDateAndTime response, or None."""
     utc = _find(root, "UTCDateTime")
@@ -212,21 +262,39 @@ async def _discover(stream_url: str, host: str, timeout: float) -> list[StreamPr
     clock_offset = timedelta(0)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
 
-        async def call(url: str, body: str, *, signed: bool = True) -> ET.Element:
-            header = security_header(username, password, clock_offset) if signed else ""
-            async with session.post(
-                url,
-                data=_SOAP.format(header=header, body=body),
-                headers={"Content-Type": "application/soap+xml"},
-                allow_redirects=False,
-            ) as resp:
-                resp.raise_for_status()
-                body = bytearray()
+        nonce_count = 0
+
+        async def post(url: str, data: str, authorization: str = "") -> tuple[int, list[str], bytes]:
+            headers = {"Content-Type": "application/soap+xml"}
+            if authorization:
+                headers["Authorization"] = authorization
+            async with session.post(url, data=data, headers=headers, allow_redirects=False) as resp:
+                content = bytearray()
                 async for chunk in resp.content.iter_chunked(65536):
-                    body += chunk
-                    if len(body) > MAX_RESPONSE_BYTES:
+                    content += chunk
+                    if len(content) > MAX_RESPONSE_BYTES:
                         raise ValueError("oversized ONVIF response")
-                return _xml(bytes(body))
+                return resp.status, resp.headers.getall("WWW-Authenticate", []), bytes(content)
+
+        async def call(url: str, body: str, *, signed: bool = True) -> ET.Element:
+            nonlocal nonce_count
+            header = security_header(username, password, clock_offset) if signed else ""
+            status, _, content = await post(url, _SOAP.format(header=header, body=body))
+            if status in (400, 401, 403, 500) and signed and username:
+                # Some cameras refuse WS-Security and want HTTP Digest: fetch the challenge, answer it.
+                plain = _SOAP.format(header="", body=body)
+                status, challenges, content = await post(url, plain)
+                parts = urlsplit(url)
+                nonce_count += 1
+                authorization = digest_authorization(
+                    challenges, method="POST", uri=parts.path + (f"?{parts.query}" if parts.query else ""),
+                    username=username, password=password, nc=nonce_count,
+                ) if status == 401 else None
+                if authorization:
+                    status, _, content = await post(url, plain, authorization)
+            if status >= 400:
+                raise ValueError(f"ONVIF request failed with HTTP {status}")
+            return _xml(content)
 
         if username:
             try:

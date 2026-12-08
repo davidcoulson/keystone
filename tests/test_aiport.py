@@ -2024,6 +2024,102 @@ def test_onvif_profiles_parse_and_fit_by_size():
     assert assign_channel_sources([main], main.url) == {"video2": main, "video3": main}
 
 
+async def test_aiport_failing_source_moves_its_channels_to_another_stream(tmp_path: Path, monkeypatch):
+    """A Medium/Low source whose relay keeps failing is dropped; its channels move to the next fitting one."""
+    from keystone.aiport_onvif import StreamProfile
+
+    main = StreamProfile("rtsp://192.0.2.9:8554/cam", 1920, 1080, 15)
+    sub = StreamProfile("rtsp://192.0.2.9:8554/cam-sub", 640, 360, 15)
+
+    async def fake_discover(url: str):
+        return [main, sub]
+
+    svc = _onvif_service(tmp_path, monkeypatch, fake_discover)
+    await svc._handle_onvif_stream_control(
+        {"deviceID": "AABBCC001122", "streaming": True, "streamUrl": main.url, "fps": 15, "audio": False}
+    )
+    cam = svc._cameras["AABBCC001122"]
+    try:
+        await cam.discovery_task
+        for ch in ("video1", "video2", "video3"):
+            await svc._handle_change_video_settings(_open_channel(ch))
+        sub_relay = cam.source_relays[sub.url]
+        assert set(sub_relay.active_channels) == {"video2", "video3"}
+
+        for _ in range(aiport.SOURCE_FAILOVER_FAILURES):  # what the relay's retry loop does on each failure
+            sub_relay._consecutive_failures += 1
+            if sub_relay._consecutive_failures == sub_relay._unavailable_after:
+                sub_relay._on_unavailable()
+        await asyncio.gather(*cam.failover_tasks)
+        assert cam.failed_sources == {sub.url} and cam.source_relays == {}
+        assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+
+        # Rediscovery that finds different profiles gives the source another try
+        cam.discovery_task = asyncio.current_task()
+        await svc._apply_discovery(cam, main.url, svc._state_epoch, [main, sub, StreamProfile(sub.url + "2", 1280, 720, 15)])
+        assert cam.failed_sources == set()
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_onvif_discovery_answers_http_digest_when_ws_security_is_refused(monkeypatch):
+    """A camera that rejects WS-Security gets the same requests unsigned, with an HTTP Digest answer."""
+    import hashlib
+
+    from keystone import aiport_onvif as m
+
+    challenge = 'Digest realm="cam", qop="auth", nonce="n1", opaque="o1"'
+    seen: list[tuple[bool, bool]] = []
+
+    def reply(body: str) -> str:
+        wrap = '<e xmlns:tds="urn:tds" xmlns:tt="urn:tt" xmlns:trt="urn:trt">{}</e>'
+        if "GetCapabilities" in body:
+            return wrap.format("<tds:Media><tt:XAddr>http://192.0.2.9/onvif/media</tt:XAddr></tds:Media>")
+        if "GetProfiles" in body:
+            return wrap.format('<trt:Profiles token="m"><tt:VideoEncoderConfiguration><tt:Encoding>H264</tt:Encoding>'
+                               "<tt:Width>1920</tt:Width><tt:Height>1080</tt:Height></tt:VideoEncoderConfiguration></trt:Profiles>")
+        return wrap.format("<tt:Uri>rtsp://192.0.2.9/live</tt:Uri>")
+
+    def check_digest(auth: str, uri: str) -> bool:
+        p = dict(part.strip().split("=", 1) for part in auth.removeprefix("Digest ").split(","))
+        p = {k: v.strip('"') for k, v in p.items()}
+        md5 = lambda v: hashlib.md5(v.encode()).hexdigest()  # noqa: E731
+        expected = md5(f"{md5('u:cam:p')}:n1:{p['nc']}:{p['cnonce']}:auth:{md5('POST:' + uri)}")
+        return p["uri"] == uri and p["response"] == expected and p["opaque"] == "o1"
+
+    class Resp:
+        def __init__(self, status: int, text: str = "", challenges: tuple[str, ...] = ()):
+            async def iter_chunked(n: int):
+                yield text.encode()
+            self.status, self.content = status, SimpleNamespace(iter_chunked=iter_chunked)
+            self.headers = SimpleNamespace(getall=lambda name, default: list(challenges) or default)
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+
+    class Session:
+        def __init__(self, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+        def post(self, url, data, headers, allow_redirects):
+            body = data.split("<s:Body>")[1].split("</s:Body>")[0]
+            signed, auth = "<Security" in data, headers.get("Authorization", "")
+            seen.append((signed, bool(auth)))
+            if "GetSystemDateAndTime" in body:
+                return Resp(500)
+            if signed:
+                return Resp(400)  # this camera rejects WS-Security outright
+            if not auth:
+                return Resp(401, challenges=(challenge,))
+            return Resp(200, reply(body)) if check_digest(auth, URL(url).path) else Resp(401)
+
+    monkeypatch.setattr(m, "_probe_device_service", lambda host, timeout: "http://192.0.2.9/onvif/device_service")
+    monkeypatch.setattr(m.aiohttp, "ClientSession", Session)
+    profiles = await m.discover_stream_profiles("rtsp://u:p@192.0.2.9/live")
+    assert [(p.url, p.width) for p in profiles] == [("rtsp://u:p@192.0.2.9/live", 1920)]
+    assert (False, True) in seen
+    assert m.digest_authorization(['Basic realm="x"'], method="POST", uri="/", username="u", password="p") is None
+
+
 async def test_onvif_discovery_identity_credentials_and_bounds(monkeypatch):
     """Paired URL carries credentials; ONVIF URIs are XML-escaped, credential-free and may spell out default ports."""
     import time
@@ -2053,7 +2149,8 @@ async def test_onvif_discovery_identity_credentials_and_bounds(monkeypatch):
                 for i in range(0, len(data), 7):  # arrives in small fragments
                     yield data[i:i + 7]
             self.content = SimpleNamespace(iter_chunked=iter_chunked)
-        def raise_for_status(self): pass
+        status = 200
+        headers = SimpleNamespace(getall=lambda name, default: default)
         async def __aenter__(self): return self
         async def __aexit__(self, *exc): return False
 

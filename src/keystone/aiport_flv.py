@@ -555,8 +555,14 @@ class FlvStreamRelay:
         transcode_vaapi_device: str = "",
         scale_source: Callable[[], FlvStreamRelay | None] | None = None,
         scale: tuple[int, int] | None = None,
+        on_unavailable: Callable[[], None] | None = None,
+        unavailable_after: int = 0,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        # Called once when the source looks gone: after `unavailable_after` consecutive failures,
+        # or when it cannot be made H.264. The relay keeps retrying unless the owner stops it.
+        self._on_unavailable = on_unavailable
+        self._unavailable_after = unavailable_after
         # Scaled mode: read another relay's video (no camera session) and re-encode it at
         # `scale` with VA-API, so Protect's Medium/Low channels cost no extra camera stream.
         self.scale_source = scale_source if scale and transcode_vaapi_device else None
@@ -1030,8 +1036,12 @@ class FlvStreamRelay:
                     )
                 if self.avc_incompatible:
                     LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
+                    if self._on_unavailable is not None:
+                        self._on_unavailable()
                     break
                 self._consecutive_failures += 1
+                if self._on_unavailable is not None and self._consecutive_failures == self._unavailable_after:
+                    self._on_unavailable()
                 error_key = _HEX_ADDR_RE.sub("0x", self.last_error)
                 now_mono = time.monotonic()
                 should_warn = (

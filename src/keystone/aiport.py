@@ -288,6 +288,9 @@ class PairedCameraState:
     ui_source: dict[str, Any] | None = None
     # ONVIF profiles discovered for stream_url; None when not discovered
     profiles: list[StreamProfile] | None = None
+    # Discovered source URLs whose relay kept failing; their channels use the paired stream
+    failed_sources: set[str] = field(default_factory=set)
+    failover_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     # Background ONVIF discovery for stream_url; it never runs under _cameras_lock
     discovery_task: asyncio.Task[None] | None = None
     # One relay per additional source URL; `relay` keeps carrying stream_url
@@ -347,6 +350,8 @@ FACE_SCAN_INTERVAL_S = 1.5
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
 ANALYZER_STALL_SECONDS = 180
+# Consecutive failures of a discovered Medium/Low source before its channels fall back
+SOURCE_FAILOVER_FAILURES = 3
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
@@ -2082,6 +2087,7 @@ class AiPortService:
         # them until rediscovery reports otherwise.
         if cam.profiles is not None and (url_changed or not discover):
             cam.profiles = None
+            cam.failed_sources.clear()
 
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
@@ -2160,6 +2166,12 @@ class AiPortService:
                 scale=(width, height),
             )
         paired = not rtsp_url or rtsp_url == cam.stream_url
+        failover: dict[str, Any] = {}
+        if not paired:
+            failover = {
+                "on_unavailable": lambda: self._source_unavailable(cam, rtsp_url),
+                "unavailable_after": SOURCE_FAILOVER_FAILURES,
+            }
 
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
@@ -2179,6 +2191,7 @@ class AiPortService:
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted if paired else None,
             transcode_vaapi_device=self._relay_transcode_device(),
+            **failover,
         )
         if paired:  # Late-alarm video buffer only on the camera's own stream
             relay.motion_video = cam.motion_video
@@ -2226,6 +2239,7 @@ class AiPortService:
             if profiles is None or profiles == cam.profiles:
                 return
             cam.profiles = profiles
+            cam.failed_sources.clear()  # New profiles: give every source another try
             await self._sync_relays(cam)
 
     @staticmethod
@@ -2292,7 +2306,8 @@ class AiPortService:
                 return sources
         if paired is None:
             return None
-        sources = {"video1": paired, **assign_channel_sources(cam.profiles or [], cam.stream_url)}
+        usable = [p for p in cam.profiles or () if p.url not in cam.failed_sources]
+        sources = {"video1": paired, **assign_channel_sources(usable, cam.stream_url)}
         return {ch: p if p.fps else replace(p, fps=cam.fps) for ch, p in sources.items()}
 
     def _channel_sizes(self, cam: PairedCameraState) -> dict[str, tuple[int, int, int]]:
@@ -2342,6 +2357,23 @@ class AiPortService:
             # Sound detection opens its own session when the relay carries no audio.
             inputs.append({"path": urlsplit(cam.stream_url).path or "/", "audio": True, "use": "audio"})
         return inputs
+
+    def _source_unavailable(self, cam: PairedCameraState, url: str) -> None:
+        task = asyncio.create_task(self._fail_over_source(cam, url), name=f"keystone-failover-{cam.device_id}")
+        cam.failover_tasks.add(task)
+        task.add_done_callback(cam.failover_tasks.discard)
+
+    async def _fail_over_source(self, cam: PairedCameraState, url: str) -> None:
+        """Move channels off a discovered source that keeps failing, onto the next usable one."""
+        async with self._cameras_lock:
+            if self._cameras.get(cam.device_id) is not cam or url not in cam.source_relays:
+                return
+            cam.failed_sources.add(url)
+            LOG.warning(
+                "AI Port source %s for %s keeps failing; its channels fall back to another stream",
+                urlsplit(url).path or "/", cam.device_id,
+            )
+            await self._sync_relays(cam)
 
     async def _sync_relays(self, cam: PairedCameraState, *, pairing: bool = False) -> None:
         """Carry each active channel on the relay for its source URL.
