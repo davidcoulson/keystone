@@ -223,6 +223,21 @@ export interface ChannelInfo {
   streamName?: string
   connected?: boolean
   bytesSent?: number
+  width?: number
+  height?: number
+  fps?: number
+  scaled?: boolean
+  audio?: boolean
+}
+
+export interface CameraInput {
+  path?: string
+  width?: number
+  height?: number
+  fps?: number
+  audio?: boolean
+  use?: "relay" | "audio"
+  channels?: string[]
 }
 
 export interface PairedCamera {
@@ -236,6 +251,7 @@ export interface PairedCamera {
   relayError?: string | null
   bytesSent?: number
   channels?: Record<string, ChannelInfo>
+  inputs?: CameraInput[]
   enabledTypes?: string[]
   licensePlateEnabled?: boolean
   packageEnabled?: boolean
@@ -263,6 +279,7 @@ export interface PairedCamera {
 
 export interface AiPortStatus {
   enabled?: boolean
+  hostname?: string
   connected?: boolean
   adopted?: boolean
   model?: string
@@ -299,7 +316,18 @@ export interface InferenceHealth {
   lastSuccessAt?: number | null
 }
 
+export interface PeerStatus {
+  url?: string
+  ok?: boolean
+  name?: string
+  error?: string
+  aiport?: AiPortStatus
+  cameras?: Record<string, string | { name?: string }>
+}
+
 export interface KeystoneStatus {
+  /** Other Keystone instances whose AI Port cameras this dashboard lists (web.peers). */
+  peers?: PeerStatus[]
   app?: string
   version?: string
   mac?: string

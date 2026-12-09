@@ -23,6 +23,7 @@ from importlib import resources
 from ipaddress import ip_address
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
@@ -238,6 +239,9 @@ def _render_dashboard(
     return template.replace("</body>", f"{seed}</body>", 1)
 
 
+_PEER_SESSION = web.AppKey("peer_session", aiohttp.ClientSession)
+
+
 def create_status_app(
     status_provider: Callable[[], dict[str, Any]],
     events_provider: Callable[[], list[dict[str, Any]]] | None = None,
@@ -247,8 +251,12 @@ def create_status_app(
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
     allowed_clients: Iterable[str] = (),
+    peers: Iterable[str] | str = (),
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
+    peer_urls = [
+        u.strip().rstrip("/") for u in (peers.split(",") if isinstance(peers, str) else peers) if u.strip()
+    ]
 
     @web.middleware
     async def only_allowed_clients(request: web.Request, handler: Handler) -> web.StreamResponse:
@@ -314,8 +322,33 @@ def create_status_app(
         resp.enable_compression()
         return resp
 
+    async def _peer_status(session: aiohttp.ClientSession, url: str) -> dict[str, Any]:
+        try:
+            async with session.get(f"{url}/api/status") as resp:
+                resp.raise_for_status()
+                peer = await resp.json()
+            aiport = peer.get("aiport") if isinstance(peer.get("aiport"), dict) else {}
+            return {
+                "url": url, "ok": True, "name": str(aiport.get("hostname") or url),
+                "aiport": aiport, "cameras": peer.get("cameras") or {},
+            }
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            return {"url": url, "ok": False, "name": url, "error": type(exc).__name__}
+
     async def api_status(_request: web.Request) -> web.Response:
-        return web.json_response(status_provider())
+        status = status_provider()
+        if peer_urls:
+            session = app[_PEER_SESSION]
+            status = {**status, "peers": list(await asyncio.gather(*(_peer_status(session, u) for u in peer_urls)))}
+        return web.json_response(status)
+
+    async def _peer_session(app: web.Application):  # type: ignore[no-untyped-def]
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as session:
+            app[_PEER_SESSION] = session
+            yield
+
+    if peer_urls:
+        app.cleanup_ctx.append(_peer_session)
 
     async def api_events(_request: web.Request) -> web.Response:
         return web.json_response({"events": await _get_events()})

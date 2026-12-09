@@ -12,7 +12,7 @@ import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import type { FeedItem, ServiceId } from "@/lib/derive"
-import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
+import { deriveAllCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
 
 export default function App() {
   const data = useKeystoneData()
@@ -28,7 +28,7 @@ export default function App() {
   const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
   const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
   const services = useMemo(() => deriveServices(status, events, feed), [status, events, feed])
-  const cameras = useMemo(() => deriveCameras(status), [status])
+  const { cameras, unreachable: unreachablePorts } = useMemo(() => deriveAllCameras(status), [status])
   const health = useMemo(() => overallHealth(services), [services])
   const accel = useMemo(() => detectAcceleration(status), [status])
 
@@ -83,6 +83,7 @@ export default function App() {
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}
+            unreachablePorts={unreachablePorts}
           />
           <Activity
             history={history}

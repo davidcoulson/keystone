@@ -5,6 +5,7 @@ import {
   cameraTotals,
   captionLatencies,
   countCategories,
+  deriveAllCameras,
   deriveCameras,
   deriveServices,
   detectAcceleration,
@@ -845,6 +846,57 @@ describe("cameras", () => {
     expect(cameraTotals(cameras).streaming).toBe(1)
   })
 
+  it("lists the camera streams Keystone opens and which Protect channels are downscaled", () => {
+    const [cam, old] = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          {
+            deviceId: "a",
+            inputs: [
+              { path: "/stream1", width: 2304, height: 1296, fps: 15, audio: false, use: "relay", channels: ["video1", "video3"] },
+              { path: "/stream1", audio: true, use: "audio" },
+            ],
+            channels: {
+              video1: { connected: true, width: 2304, height: 1296, scaled: false, audio: true },
+              video3: { connected: true, width: 640, height: 360, scaled: true, audio: false },
+            },
+          },
+          { deviceId: "b", channels: { video1: { connected: true } } },
+        ],
+      },
+    })
+    expect(cam.inputs).toEqual([
+      { path: "/stream1", resolution: "2304×1296", fps: 15, audio: false, audioOnly: false, feeds: ["H", "L"] },
+      { path: "/stream1", resolution: "", fps: 0, audio: true, audioOnly: true, feeds: [] },
+    ])
+    expect(cam.channels.map((c) => [c.name, c.tier, c.scaled, c.audio])).toEqual([
+      ["video1", "H", false, true],
+      ["video3", "L", true, false],
+    ])
+    expect(old.inputs).toBeNull()
+  })
+
+  it("lists peer AI Port cameras with their AI Port and reports unreachable peers", () => {
+    const { cameras, unreachable } = deriveAllCameras({
+      aiport: { enabled: true, hostname: "keystone-aiport", pairedCameras: [{ deviceId: "a" }] },
+      peers: [
+        {
+          ok: true, name: "keystone-aiport-2", cameras: { b: { name: "Upstairs" } },
+          aiport: { enabled: true, pairedCameras: [{ deviceId: "b" }] },
+        },
+        { ok: false, name: "http://127.0.0.1:8090" },
+      ],
+    })
+    expect(cameras.map((c) => [c.name, c.port, c.remote])).toEqual([
+      ["a", "keystone-aiport", false],
+      ["Upstairs", "keystone-aiport-2", true],
+    ])
+    expect(unreachable).toEqual(["http://127.0.0.1:8090"])
+    // Without peers nothing is labelled.
+    expect(deriveAllCameras({ aiport: { enabled: true, pairedCameras: [{ deviceId: "a" }] } }).cameras[0].port).toBe("")
+  })
+
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {
     const cameras = deriveCameras({
       aiport: {
@@ -873,6 +925,17 @@ describe("cameras", () => {
     const driveway = cams.find((c) => c.name === "Driveway East")!
     expect(driveway.state).toBe("partial")
     expect(driveway.detections.find((d) => d.key === "licensePlate")?.count).toBe(10)
+  })
+
+  it("labels channels with the size of the source each relay carries", () => {
+    const [cam] = deriveCameras({ aiport: { enabled: true, pairedCameras: [{ deviceId: "AABBCC001122", channels: {
+      video1: { connected: true, width: 2048, height: 1152, fps: 20 },
+      video3: { connected: true, width: 640, height: 360, fps: 20 },
+      video2: { connected: false },
+    } }] } })
+    expect(cam.channels.map((c) => [c.name, c.resolution, c.fps])).toEqual([
+      ["video1", "2048×1152", 20], ["video2", "", 0], ["video3", "640×360", 20],
+    ])
   })
 
   it("totals the relay", () => {

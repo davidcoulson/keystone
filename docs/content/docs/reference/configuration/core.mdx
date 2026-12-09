@@ -85,6 +85,7 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 | `bind_host` | `127.0.0.1` | `KEYSTONE_WEB_BIND_HOST` | Localhost by default, so captions and metadata are not exposed unauthenticated on the LAN. Set `0.0.0.0` only on a trusted management network or behind an authenticating reverse proxy. |
 | `port` | `8088` | `KEYSTONE_WEB_PORT` | Dashboard port |
 | `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
+| `peers` | `[]` | `KEYSTONE_WEB_PEERS` | Other Keystone dashboard URLs (for example `http://127.0.0.1:8089`) whose AI Port cameras this dashboard lists too. Each peer must allow this host in its `web.allowed_clients`. |
 
 ## cameras [#cameras]
 

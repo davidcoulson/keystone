@@ -2,6 +2,7 @@ import { fmtAge, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
   AiPortStatus,
+  ChannelInfo,
   DetectorInfo,
   InferenceHealth,
   FeedEvent,
@@ -1244,6 +1245,10 @@ export function overallHealth(services: ServiceView[]): HealthView {
 export type DetectionKey = "person" | "vehicle" | "animal" | "face" | "licensePlate" | "package"
 
 export interface CameraView {
+  /** AI Port that pairs the camera; empty unless web.peers lists other Keystone instances. */
+  port: string
+  /** Paired on a peer instance, so this dashboard's history has no events for it. */
+  remote: boolean
   id: string
   name: string
   showId: boolean
@@ -1251,7 +1256,12 @@ export interface CameraView {
   fps: number
   state: "live" | "partial" | "idle"
   relayWarning: string | null
-  channels: { name: string; connected: boolean; bytes: number; stream: string }[]
+  channels: {
+    name: string; tier: string; connected: boolean; bytes: number; stream: string; resolution: string; fps: number
+    scaled: boolean; audio: boolean
+  }[]
+  /** Streams opened on the camera; null when the status predates this field. */
+  inputs: { path: string; resolution: string; fps: number; audio: boolean; audioOnly: boolean; feeds: string[] }[] | null
   bytes: number
   hwaccelLabel: string | null
   detections: { key: DetectionKey; count: number }[]
@@ -1272,18 +1282,38 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
     .map((cam) => {
       const id = str(cam.deviceId)
       const name = resolveCameraName(id, cam.name, status.cameras)
-      const channelMap = obj<Record<string, { streamName?: string; connected?: boolean; bytesSent?: number }>>(cam.channels)
+      const channelMap = obj<Record<string, ChannelInfo>>(cam.channels)
       const channels = Object.keys(channelMap)
         .sort((a, b) => Number(!a.startsWith("video")) - Number(!b.startsWith("video")) || a.localeCompare(b))
         .map((k) => ({
           name: k,
+          tier: channelTier(k),
           connected: Boolean(channelMap[k]?.connected),
           bytes: num(channelMap[k]?.bytesSent),
           stream: str(channelMap[k]?.streamName) || k,
+          resolution: num(channelMap[k]?.width) && num(channelMap[k]?.height)
+            ? `${num(channelMap[k]?.width)}×${num(channelMap[k]?.height)}`
+            : "",
+          fps: num(channelMap[k]?.fps),
+          scaled: Boolean(channelMap[k]?.scaled),
+          audio: Boolean(channelMap[k]?.audio),
         }))
       if (!channels.length) {
-        channels.push({ name: "relay", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay" })
+        channels.push({
+          name: "relay", tier: "", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay",
+          resolution: "", fps: 0, scaled: false, audio: false,
+        })
       }
+      const inputs = Array.isArray(cam.inputs)
+        ? cam.inputs.map((i) => ({
+            path: str(i?.path) || "/",
+            resolution: num(i?.width) && num(i?.height) ? `${num(i?.width)}×${num(i?.height)}` : "",
+            fps: num(i?.fps),
+            audio: Boolean(i?.audio),
+            audioOnly: i?.use === "audio",
+            feeds: (Array.isArray(i?.channels) ? i.channels : []).map((c) => channelTier(String(c))).filter(Boolean),
+          }))
+        : null
       const live = channels.filter((c) => c.connected).length
       const types = new Set((Array.isArray(cam.enabledTypes) ? cam.enabledTypes : []).map((t) => String(t)))
       const lowered = new Set([...types].map((t) => t.toLowerCase()))
@@ -1310,6 +1340,8 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
       const width = num(cam.width)
       const height = num(cam.height)
       return {
+        port: "",
+        remote: false,
         id,
         name,
         showId: Boolean(id) && name !== id,
@@ -1320,6 +1352,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
           ? errorText(cam.relayError) ?? "Set the camera's main stream encoding to H.264 for High live view and recording."
           : null,
         channels,
+        inputs,
         bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
         hwaccelLabel: decodeLabel(cam),
         detections,
@@ -1331,12 +1364,39 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
     })
 }
 
+const TIERS: Record<string, string> = { video1: "H", video2: "M", video3: "L" }
+
+/** Protect's quality letter for a channel: High, Medium, Low. */
+export function channelTier(name: string): string {
+  return TIERS[name] ?? ""
+}
+
 function decodeLabel(cam: PairedCamera): string | null {
   if (cam.hwaccelBackend === "videotoolbox") return "VideoToolbox"
   if (cam.hwaccelBackend === "vaapi" || (cam.hwaccelBackend === undefined && cam.vaapiActive)) {
     return "VA-API"
   }
   return null
+}
+
+/** This instance's cameras plus those of each reachable peer, labelled by AI Port when peers exist. */
+export function deriveAllCameras(status: KeystoneStatus): { cameras: CameraView[]; unreachable: string[] } {
+  const peers = Array.isArray(status.peers) ? status.peers : []
+  const local = deriveCameras(status)
+  if (!peers.length) return { cameras: local, unreachable: [] }
+  const own = str(obj<AiPortStatus>(status.aiport).hostname) || "This AI Port"
+  const cameras = local.map((c) => ({ ...c, port: own }))
+  const unreachable: string[] = []
+  for (const peer of peers) {
+    const name = str(peer?.name) || str(peer?.url) || "peer"
+    if (!peer?.ok) {
+      unreachable.push(name)
+      continue
+    }
+    const peerCams = deriveCameras({ aiport: peer.aiport, cameras: peer.cameras })
+    cameras.push(...peerCams.map((c) => ({ ...c, port: name, remote: true })))
+  }
+  return { cameras, unreachable }
 }
 
 export function cameraTotals(cameras: CameraView[]) {

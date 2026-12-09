@@ -562,6 +562,7 @@ class KeystoneRuntime:
                 allowed_clients=self.config.web.allowed_clients,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
+                peers=self.config.web.peers,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
