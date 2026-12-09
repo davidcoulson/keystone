@@ -759,3 +759,9 @@ async def test_deletion_uses_last_accepted_idle_level(uncalibrated_camera, dupli
     assert cam.waiting_for_motion == (expected is False)
     assert await receive(111, _notice(value="false", stamp=_utc(99))) is expected
     assert await receive(112, _notice(value="true", stamp="")) is True
+
+
+def test_subscription_address_may_use_another_port_on_the_same_host():
+    # Tapo answers CreatePullPointSubscription with a per-subscription port.
+    base = ev.onvif_endpoint_url("http://192.0.2.40:2020/onvif/service")
+    assert ev.onvif_endpoint_url("http://192.0.2.40:1024/event-1024_1024", base, allow_port_change=True).port == 1024
