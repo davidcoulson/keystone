@@ -87,6 +87,7 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 | `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | One exact HTTPS origin for a dashboard behind a proxy that terminates TLS, e.g. `https://dashboard.example:8443`. Keystone uses the request scheme and host only when both origin settings are empty. |
 | `external_origins` | `[]` | `KEYSTONE_WEB_EXTERNAL_ORIGINS` | Exact HTTP or HTTPS origins for a dashboard reached through multiple URLs, e.g. `[https://dashboard.example, http://192.0.2.10:8088]`. Separate entries with commas in the environment variable. |
 | `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
+| `peers` | `[]` | `KEYSTONE_WEB_PEERS` | Other Keystone dashboard URLs (for example `http://127.0.0.1:8089`) whose AI Port cameras this dashboard lists too. Each peer must allow this host in its `web.allowed_clients`. |
 
 For Animals edits, photo uploads and threshold previews, Keystone accepts a browser's `Origin` if it matches either setting. The same check applies to dashboard perception requests when no bearer token is configured. If you set either origin option, include every origin you use, including your local URL. Keystone ignores forwarded headers.
 

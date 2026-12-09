@@ -504,6 +504,9 @@ class WebConfig:
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
     external_origin: str = ""
     external_origins: list[str] = field(default_factory=list)
+    # Other Keystone dashboards (e.g. http://127.0.0.1:8089) whose AI Port cameras this
+    # dashboard lists too; each peer must allow this host in its web.allowed_clients
+    peers: list[str] = field(default_factory=list)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -1774,6 +1777,7 @@ def load_config(
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
         ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
         ("WEB_EXTERNAL_ORIGINS", cfg.web, "external_origins", _as_str_list),
+        ("WEB_PEERS", cfg.web, "peers", str),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.
