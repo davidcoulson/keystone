@@ -7624,7 +7624,8 @@ async def test_stop_closes_flv_sinks_before_stopping_motion_listener(tmp_path: P
     # Stopping while a UI stream control call awaits _stop_motion_listener must not start pipelines.
     cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://192.0.2.6/live")
     cam2_relay = cam2.relay = SimpleNamespace(
-        start=Mock(), close_sinks=AsyncMock(), stop=AsyncMock(), avc_incompatible=False
+        start=Mock(), close_sinks=AsyncMock(), stop=AsyncMock(), avc_incompatible=False,
+        rtsp_url=cam2.stream_url, active_channels=[],
     )
     cam2.motion_listener = asyncio.create_task(asyncio.sleep(3600))
     svc._cameras[cam2.device_id] = cam2
@@ -8387,3 +8388,564 @@ async def test_aiport_run_loop_resets_backoff_after_stable_connection(
     await svc._run_loop()
 
     assert sleeps == [1.0, 2.0, 1.0, 2.0]
+
+
+def _onvif_service(tmp_path: Path, monkeypatch, discover) -> AiPortService:
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(aiport, "discover_stream_profiles", discover)
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    return svc
+
+
+def _open_channel(ch: str, dest: str = "tcp://127.0.0.1:7550") -> dict:
+    return {"deviceID": "AABBCC001122", "video": {ch: {"avSerializer": {
+        "destinations": [dest], "parameters": {"streamName": ch}}}}}
+
+
+def _advertised(res: dict) -> list[tuple[int, int, int]]:
+    return [(res["video"][c]["width"], res["video"][c]["height"], res["video"][c]["fps"]) for c in ("video1", "video2", "video3")]
+
+
+async def test_aiport_onvif_discovery_routes_each_channel_to_its_fitting_profile(tmp_path: Path, monkeypatch):
+    """High carries the paired profile at any size; Medium and Low get fitting profiles, one copy relay per source."""
+    from keystone.aiport_onvif import StreamProfile
+
+    main = StreamProfile("rtsp://192.0.2.9:8554/cam", 2560, 1440, 20)
+    low = StreamProfile("rtsp://192.0.2.9:8554/cam-low", 640, 360, 0)  # no FrameRateLimit
+    discovered: list[str] = []
+
+    async def fake_discover(url: str):
+        discovered.append(url)
+        return [low, main]
+
+    svc = _onvif_service(tmp_path, monkeypatch, fake_discover)
+    # Protect sent no dimensions: High still carries the paired 2560x1440 profile, not a 1920x1080 guess
+    await svc._handle_onvif_stream_control(
+        {"deviceID": "AABBCC001122", "streaming": True, "streamUrl": main.url, "fps": 15, "audio": False}
+    )
+    cam = svc._cameras["AABBCC001122"]
+    try:
+        await cam.discovery_task
+        assert discovered == [main.url] and cam.discovery_task is None
+        for ch in ("video1", "video2", "video3"):
+            res = await svc._handle_change_video_settings(_open_channel(ch))
+        main_relay, low_relay = cam.relay, cam.source_relays[low.url]
+        assert main_relay is not None and main_relay.rtsp_url == main.url
+        assert main_relay.active_channels == ["video1"]
+        # No 1280x720 profile: Medium takes the largest that fits, 640x360. Its missing fps is the camera's.
+        assert set(low_relay.active_channels) == {"video2", "video3"}
+        assert _advertised(res) == [(2560, 1440, 20), (640, 360, 15), (640, 360, 15)]
+        status = svc._channel_status(cam)
+        assert {c: (s["width"], s["height"]) for c, s in status.items()} == {
+            "video1": (2560, 1440), "video2": (640, 360), "video3": (640, 360)}
+
+        assert svc._local_flv_relay(cam) is main_relay
+
+        # Closing one channel leaves the other relays untouched; closing the last on a source stops it
+        await svc._handle_change_video_settings(_open_channel("video2", "file:///dev/null"))
+        assert cam.relay is main_relay and cam.source_relays == {low.url: low_relay}
+        # With High closed and no local consumers, the paired stream's reader stops too
+        await svc._handle_change_video_settings(_open_channel("video1", "file:///dev/null"))
+        assert cam.relay is None and cam.source_relays == {low.url: low_relay}
+        await svc._handle_change_video_settings(_open_channel("video3", "file:///dev/null"))
+        assert cam.relay is None and cam.source_relays == {}
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_aiport_without_discovery_relays_the_pairing_stream_at_nominal_sizes(tmp_path: Path, monkeypatch):
+    """No discovery (unavailable, or UiStreamControl): every channel copies streamUrl, advertised as before."""
+    calls: list[str] = []
+
+    async def unavailable(url: str):
+        calls.append(url)
+        return None
+
+    svc = _onvif_service(tmp_path, monkeypatch, unavailable)
+    for fn, pair in (
+        ("OnvifStreamControl", {"streamUrl": "rtsp://192.0.2.9/cam"}),
+        ("UiStreamControl", {"ip": "192.0.2.1", "port": 7447, "uri": "token"}),
+    ):
+        await svc._dispatch_rpc(fn, {"deviceID": "AABBCC001122", "streaming": True, **pair,
+                                     "width": 2048, "height": 1152, "fps": 20, "audio": False})
+        cam = svc._cameras["AABBCC001122"]
+        try:
+            if cam.discovery_task is not None:
+                await cam.discovery_task
+            for ch in ("video1", "video3"):
+                res = await svc._dispatch_rpc("ChangeVideoSettings", _open_channel(ch))
+            assert cam.profiles is None and cam.source_relays == {}
+            assert set(cam.relay.active_channels) == {"video1", "video3"}
+            assert _advertised(res) == [(2048, 1152, 20), (1280, 720, 20), (640, 360, 20)]
+        finally:
+            await svc._dispatch_rpc(fn, {"deviceID": "AABBCC001122", "streaming": False})
+    # Protect's own restream is not discovered
+    assert calls == ["rtsp://192.0.2.9/cam"]
+
+
+async def test_aiport_onvif_discovery_runs_outside_the_camera_lock(tmp_path: Path, monkeypatch):
+    """Pairing replies at once; stale results (reset, new URL, re-pair, unpair) are dropped; no task outlives its camera."""
+    from keystone.aiport_onvif import StreamProfile
+
+    url_a, url_b = "rtsp://192.0.2.9:8554/a", "rtsp://192.0.2.9:8554/b"
+    gates: dict[str, asyncio.Event] = {}
+    results: dict[str, list[StreamProfile] | None] = {}
+
+    async def gated(url: str):
+        gates[url] = asyncio.Event()
+        await gates[url].wait()
+        return results[url]
+
+    svc = _onvif_service(tmp_path, monkeypatch, gated)
+
+    def pair(url: str) -> dict:
+        return {"deviceID": "AABBCC001122", "streaming": True, "streamUrl": url,
+                "width": 1920, "height": 1080, "fps": 20, "audio": False}
+
+    profiles_a = [StreamProfile(url_a, 1920, 1080, 20), StreamProfile(url_a + "-low", 640, 360, 20)]
+    results[url_a] = profiles_a
+    reply = await asyncio.wait_for(svc._dispatch_rpc("OnvifStreamControl", pair(url_a)), 1)
+    assert reply["status"] == "started"
+    cam = svc._cameras["AABBCC001122"]
+    first = cam.discovery_task
+    try:
+        await asyncio.sleep(0)
+        assert url_a in gates and not first.done() and not svc._cameras_lock.locked()
+        # Other camera RPCs keep running while discovery is pending
+        await asyncio.wait_for(svc._dispatch_rpc("ChangeAudioEventsSettings", {"deviceID": "AABBCC001122"}), 1)
+
+        # ChangeVideoSettings waits for the pending discovery, without the lock, then advertises it
+        change = asyncio.create_task(svc._dispatch_rpc("ChangeVideoSettings", _open_channel("video3")))
+        await asyncio.sleep(0.05)
+        assert not change.done() and not svc._cameras_lock.locked()
+        gates[url_a].set()
+        res = await asyncio.wait_for(change, 1)
+        assert cam.profiles == profiles_a and cam.discovery_task is None
+        assert _advertised(res)[2] == (640, 360, 20)
+        assert list(cam.source_relays) == [url_a + "-low"]
+
+        # Same URL re-paired: an unanswered rediscovery keeps the last profiles
+        results[url_a] = None
+        await svc._dispatch_rpc("OnvifStreamControl", pair(url_a))
+        await asyncio.sleep(0)
+        gates[url_a].set()
+        await cam.discovery_task
+        assert cam.profiles == profiles_a and list(cam.source_relays) == [url_a + "-low"]
+
+        # A re-pair while ChangeVideoSettings waits: it waits for the new discovery and advertises it
+        mid = StreamProfile(url_a + "-mid", 1280, 720, 20)
+        results[url_a] = [profiles_a[0], mid]
+        await svc._dispatch_rpc("OnvifStreamControl", pair(url_a))
+        await asyncio.sleep(0)
+        change = asyncio.create_task(svc._dispatch_rpc("ChangeVideoSettings", _open_channel("video2")))
+        await asyncio.sleep(0.05)
+        await svc._dispatch_rpc("OnvifStreamControl", pair(url_a))
+        await asyncio.sleep(0.05)
+        assert not change.done()
+        gates[url_a].set()
+        res = await asyncio.wait_for(change, 1)
+        assert _advertised(res)[1] == (1280, 720, 20) and cam.profiles == [profiles_a[0], mid]
+
+        # A new URL drops the old profiles at once and cancels the pending discovery
+        await svc._dispatch_rpc("OnvifStreamControl", pair(url_a))
+        pending = cam.discovery_task
+        await asyncio.sleep(0)
+        results[url_b] = [StreamProfile(url_b, 1920, 1080, 20)]
+        await svc._dispatch_rpc("OnvifStreamControl", pair(url_b))
+        assert pending.cancelled() and cam.profiles is None and cam.source_relays == {}
+        assert cam.relay.rtsp_url == url_b and set(cam.relay.active_channels) == {"video2", "video3"}
+
+        # A reset while discovering (new epoch) makes the result stale
+        await asyncio.sleep(0)
+        svc._state_epoch += 1
+        gates[url_b].set()
+        await cam.discovery_task
+        assert cam.profiles is None and cam.discovery_task is not None  # never applied
+
+        # Unpairing cancels a pending discovery; nothing is applied to the retired camera
+        epoch = svc._state_epoch
+        await svc._dispatch_rpc("OnvifStreamControl", pair(url_b), epoch)
+        pending = cam.discovery_task
+        await asyncio.sleep(0)
+        assert await svc._dispatch_rpc("OnvifStreamControl", {"deviceID": "AABBCC001122", "streaming": False}, epoch) == {
+            "status": "stopped", "usedPoints": 0}
+        assert pending.cancelled() and cam.discovery_task is None and "AABBCC001122" not in svc._cameras
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+def test_onvif_profiles_parse_and_fit_by_size():
+    import xml.etree.ElementTree as ET
+
+    from keystone.aiport_onvif import StreamProfile, assign_channel_sources, parse_profiles
+
+    def prof(token: str, encoding: str, w: int, h: int, fps: int | None) -> str:
+        rate = f"<tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit></tt:RateControl>" if fps else ""
+        return (f'<trt:Profiles token="{token}"><tt:VideoEncoderConfiguration><tt:Encoding>{encoding}</tt:Encoding>'
+                f"<tt:Resolution><tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height></tt:Resolution>{rate}"
+                "</tt:VideoEncoderConfiguration></trt:Profiles>")
+
+    xml = ('<trt:GetProfilesResponse xmlns:trt="urn:trt" xmlns:tt="urn:tt">'
+           + prof("main_stream", "H264", 2048, 1152, 20) + prof("mjpeg", "JPEG", 640, 360, 5)
+           + prof("hevc", "H265", 1280, 720, 20) + prof("sub_stream", "H264", 640, 360, None)
+           + '<trt:Profiles token="audio_only"><tt:Name>A</tt:Name></trt:Profiles></trt:GetProfilesResponse>')
+    # Only H.264 video profiles: the relay copies video into AVC-tagged FLV. A missing frame rate is 0.
+    expected = [("main_stream", 2048, 1152, 20), ("sub_stream", 640, 360, 0)]
+    assert parse_profiles(xml) == expected
+    assert parse_profiles(ET.fromstring(xml)) == expected
+    # DTDs are refused in any declared encoding, before an entity can expand
+    assert parse_profiles(('<?xml version="1.0" encoding="UTF-16"?>' + xml).encode("utf-16")) == expected
+    bomb = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE e [<!ENTITY a "aaaaaaaa">]><e>&a;&a;</e>'
+    with pytest.raises(ValueError):
+        parse_profiles(bomb.encode("utf-16"))
+
+    main = StreamProfile("rtsp://h/main", 2048, 1152, 20)
+    mid = StreamProfile("rtsp://h/mid", 1280, 720, 20)
+    low = StreamProfile("rtsp://h/low", 640, 360, 15)
+    # Order of discovered profiles does not matter; Medium and Low take the largest that fits
+    assert assign_channel_sources([low, main, mid], main.url) == {"video2": mid, "video3": low}
+    # No profile fits Low: the closest (smallest) stream
+    assert assign_channel_sources([main, mid], main.url) == {"video2": mid, "video3": mid}
+    assert assign_channel_sources([main], main.url) == {"video2": main, "video3": main}
+
+
+async def test_onvif_discovery_identity_credentials_and_bounds(monkeypatch):
+    """Paired URL carries credentials; ONVIF URIs are XML-escaped, credential-free and may spell out default ports."""
+    import time
+    import xml.etree.ElementTree as ET
+
+    from keystone import aiport_onvif as m
+
+    uris = {"main": "rtsp://192.0.2.9:8655/cam?ch=1&amp;sub=0", "sub": "rtsp://192.0.2.9:8655/cam-low"}
+
+    def reply(body: str) -> str:
+        wrap = '<e xmlns:tds="urn:tds" xmlns:tt="urn:tt" xmlns:trt="urn:trt">{}</e>'
+        if "GetCapabilities" in body:
+            return wrap.format("<tds:Media><tt:XAddr>http://192.0.2.9:8085/onvif/media_service</tt:XAddr></tds:Media>")
+        if "GetProfiles" in body:
+            prof = ('<trt:Profiles token="{t}"><tt:VideoEncoderConfiguration><tt:Encoding>H264</tt:Encoding>'
+                    "<tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height><tt:FrameRateLimit>20</tt:FrameRateLimit>"
+                    "</tt:VideoEncoderConfiguration></trt:Profiles>")
+            return wrap.format(prof.format(t="main&amp;1", w=2048, h=1152) + prof.format(t="sub", w=640, h=360))
+        # Opaque tokens are XML-escaped in the request (well-formed body required)
+        ET.fromstring(body)
+        return wrap.format(f"<tt:Uri>{uris['main' if '<ProfileToken>main&amp;1<' in body else 'sub']}</tt:Uri>")
+
+    class Resp:
+        def __init__(self, text: str):
+            async def iter_chunked(n: int):
+                data = text.encode()
+                for i in range(0, len(data), 7):  # arrives in small fragments
+                    yield data[i:i + 7]
+            self.content = SimpleNamespace(iter_chunked=iter_chunked)
+        status = 200
+        headers = SimpleNamespace(getall=lambda name, default: default)
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+
+    class Session:
+        def __init__(self, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+        def post(self, url, data, headers, allow_redirects):
+            assert allow_redirects is False  # a redirect could send the request to another host
+            return Resp(reply(data.split("<s:Body>")[1].split("</s:Body>")[0]))
+
+    monkeypatch.setattr(m, "_probe_device_service", lambda host, timeout: "http://192.0.2.9:8085/onvif/device_service")
+    monkeypatch.setattr(m.aiohttp, "ClientSession", Session)
+
+    # XML-escaped query is decoded before comparison; the paired URL keeps Protect's credentials,
+    # and the same-host substream inherits them
+    paired = "rtsp://user:secret@192.0.2.9:8655/cam?ch=1&sub=0"
+    assert await m.discover_stream_profiles(paired) == [
+        m.StreamProfile(paired, 2048, 1152, 20),
+        m.StreamProfile("rtsp://user:secret@192.0.2.9:8655/cam-low", 640, 360, 20),
+    ]
+    # Same device, but the paired path is not one of its profiles: not the paired camera
+    assert await m.discover_stream_profiles("rtsp://user:secret@192.0.2.9:8655/other") is None
+    # A default port matches whether or not it is spelled out
+    for scheme, port in (("rtsp", 554), ("rtsps", 322)):
+        uris["main"] = f"{scheme}://192.0.2.9:{port}/cam"
+        assert [p.url for p in await m.discover_stream_profiles(f"{scheme}://u:p@192.0.2.9/cam")][0] == f"{scheme}://u:p@192.0.2.9/cam"
+    uris["main"] = "rtsp://192.0.2.9:8655/cam?ch=1&amp;sub=0"
+    # A malformed port, another host, or a URI with its own credentials is skipped, never given ours
+    for bad in ("rtsp://192.0.2.9:bad/cam-low", "rtsp://198.51.100.7:8655/cam-low", "rtsp://other:pw@192.0.2.9:8655/cam-low"):
+        uris["sub"] = bad
+        assert [p.url for p in await m.discover_stream_profiles(paired)] == [paired]
+    # DTDs are refused
+    uris["sub"] = 'x</tt:Uri></e><!DOCTYPE e [<!ENTITY a "b">]><e><tt:Uri>y'
+    assert await m.discover_stream_profiles(paired) is None
+    # Hostnames (DNS) are not discovered; a hung device is bounded by the overall deadline
+    assert await m.discover_stream_profiles("rtsp://user:secret@camera.local:8655/cam") is None
+
+    def hang(host, timeout):
+        time.sleep(0.5)
+        return "http://192.0.2.9:8085/onvif/device_service"
+
+    monkeypatch.setattr(m, "_probe_device_service", hang)
+    started = time.monotonic()
+    assert await m.discover_stream_profiles(paired, deadline=0.1) is None
+    assert time.monotonic() - started < 0.4
+
+
+def test_relay_audio_off_lists_camera_ids(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.audio = True
+    assert svc._relay_audio(cam)
+    svc.config.aiport.relay_audio_off = f"OTHER, {cam.device_id.lower()}"
+    assert not svc._relay_audio(cam)
+    assert svc._create_camera_relay(cam).include_audio is False
+    svc.config.aiport.relay_audio_off = "all"
+    assert not svc._relay_audio(cam)
+
+
+def test_onvif_security_header_digest():
+    import base64
+    import hashlib
+    import re
+
+    from keystone.aiport_onvif import security_header
+
+    assert security_header("", "secret") == ""
+    header = security_header("a<b", "p@ss")
+    assert "<Username>a&lt;b</Username>" in header
+    nonce = base64.b64decode(re.search(r"<Nonce[^>]*>([^<]+)<", header)[1])
+    created = re.search(r"<Created[^>]*>([^<]+)<", header)[1]
+    digest = re.search(r"<Password[^>]*>([^<]+)<", header)[1]
+    assert digest == base64.b64encode(hashlib.sha1(nonce + created.encode() + b"p@ss").digest()).decode()
+
+
+def test_onvif_device_time_sets_token_creation_time():
+    import re
+    from datetime import UTC, datetime, timedelta
+
+    from keystone.aiport_onvif import _xml, parse_device_time, security_header
+
+    reply = _xml(
+        '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema">'
+        "<e:Body><GetSystemDateAndTimeResponse><SystemDateAndTime><tt:UTCDateTime>"
+        "<tt:Time><tt:Hour>12</tt:Hour><tt:Minute>10</tt:Minute><tt:Second>35</tt:Second></tt:Time>"
+        "<tt:Date><tt:Year>2026</tt:Year><tt:Month>12</tt:Month><tt:Day>6</tt:Day></tt:Date>"
+        "</tt:UTCDateTime></SystemDateAndTime></GetSystemDateAndTimeResponse></e:Body></e:Envelope>"
+    )
+    assert parse_device_time(reply) == datetime(2026, 12, 6, 12, 10, 35, tzinfo=UTC)
+    assert parse_device_time(_xml("<a><UTCDateTime><Date/></UTCDateTime></a>")) is None
+
+    created = re.search(r"<Created[^>]*>([^<]+)<", security_header("u", "p", timedelta(hours=-3)))[1]
+    stamped = datetime.strptime(created, "%Y-%m-%dT%H:%M:%S.000Z").replace(tzinfo=UTC)
+    assert abs(stamped - (datetime.now(UTC) - timedelta(hours=3))) < timedelta(seconds=5)
+
+
+async def test_flv_relay_scales_paired_relay_on_the_cpu(tmp_path: Path):
+    """A scaled relay re-encodes the paired relay's video (stdin) with x264, never opening the camera."""
+    from keystone.aiport_flv import FlvStreamRelay, build_extended_trailer, build_flv_tag
+
+    seen = tmp_path / "scale_args.txt"
+    fed = tmp_path / "scale_stdin.bin"
+    fake_ffmpeg = tmp_path / "fake_scale_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"open({str(seen)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+        f"open({str(fed)!r}, 'wb').write(sys.stdin.buffer.read(3))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    source = FlvStreamRelay(ffmpeg_path="/bin/false", device_id="CAM", rtsp_url="rtsp://192.0.2.10/s")
+    source.start = lambda: None  # type: ignore[method-assign]
+    source._avc_sequence = b"\x17\x00\x00\x00\x00seq"
+    frame = build_flv_tag(0x09, b"\x17\x01\x00\x00\x00frame", 0, extended=False)
+    source._gop = [(0, frame + build_extended_trailer(0))]
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM",
+        rtsp_url="keystone-scaled:640x360",
+        destination=f"tcp://127.0.0.1:{port}",
+        scale_source=lambda: source,
+        scale=(640, 360),
+    )
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            while not (fed.exists() and fed.stat().st_size and relay._consecutive_failures):
+                await asyncio.sleep(0.05)
+        args = seen.read_text()
+        assert "-i pipe:0" in args and "scale=640:360:flags=fast_bilinear" in args and "-an" in args
+        assert "rtsp" not in args and "libx264" in args and "vaapi" not in args
+        assert fed.read_bytes() == b"FLV"
+        # A failed encode retries instead of disabling the channel, and frees its subscription.
+        assert not relay.avc_incompatible and not source._local_subscribers
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_single_stream_scales_medium_and_low_from_paired_relay(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.aiport.single_stream = "112233445566"
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+
+    pair = {"deviceID": "112233445566", "streaming": True, "streamUrl": "rtsp://192.0.2.10/stream1"}
+    await svc._dispatch_rpc("OnvifStreamControl", pair)
+    cam = svc._cameras["112233445566"]
+    cam.width, cam.height, cam.fps = 2304, 1296, 15
+    try:
+        assert svc._channel_sizes(cam) == {
+            "video1": (2304, 1296, 15), "video2": (1280, 720, 15), "video3": (640, 360, 15),
+        }
+        for i, ch in enumerate(("video1", "video2", "video3")):
+            cam.channels[ch] = ("tcp://127.0.0.1:7550", f"s{i}")
+        await svc._sync_relays(cam)
+        assert cam.relay is not None and cam.relay.active_channels == ["video1"]
+        assert cam.relay.rtsp_url == "rtsp://192.0.2.10/stream1"
+        assert sorted(cam.source_relays) == ["keystone-scaled:1280x720", "keystone-scaled:640x360"]
+        for relay in cam.source_relays.values():
+            assert relay.scale_source is not None and relay.scale_source() is cam.relay
+        # The dashboard sees one camera stream feeding a copied High and two downscaled channels.
+        assert svc._camera_inputs(cam) == [{
+            "path": "/stream1", "width": 2304, "height": 1296, "fps": 15, "audio": True, "use": "relay",
+            "channels": ["video1", "video2", "video3"],
+        }]
+        status = svc._channel_status(cam)
+        assert [status[ch]["scaled"] for ch in ("video1", "video2", "video3")] == [False, True, True]
+        assert status["video1"]["audio"] and not status["video2"]["audio"]
+        # Without Protect's High channel the paired relay still runs for the scaled ones.
+        cam.channels.pop("video1")
+        await svc._sync_relays(cam)
+        assert cam.relay is not None and cam.relay.has_local_consumers
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_flv_relay_restores_audio_after_video_only_fallback(monkeypatch):
+    """A steady video-only stream is restarted with audio once a probe finds the audio back."""
+    from keystone.aiport_flv import FlvStreamRelay
+
+    relay = FlvStreamRelay(ffmpeg_path="/bin/false", device_id="CAM", rtsp_url="rtsp://192.0.2.10/s")
+    relay._use_audio = False
+    relay._stream_established = True
+    relay._audio_header_failures = 1
+    relay._next_audio_retry_mono = 0.0
+    probes = iter([False, True])
+
+    async def fake_probe() -> bool:
+        return next(probes)
+
+    terminated = []
+    relay._proc = SimpleNamespace(returncode=None, terminate=lambda: terminated.append(True))  # type: ignore[assignment]
+    monkeypatch.setattr(relay, "_probe_audio", fake_probe)
+    relay.audio_retry_cooldown = relay.audio_retry_max_cooldown = 0.0  # Retry the probe at once.
+    monkeypatch.setattr(aiport_flv.asyncio, "sleep", AsyncMock())
+
+    await asyncio.wait_for(relay._watch_for_audio(), 2)
+    # The failed probe backs off and keeps the stream; the good one restarts it with audio.
+    assert relay._audio_header_failures == 2
+    assert terminated == [True] and relay._audio_upgrade_pending and relay._next_audio_retry_mono == 0.0
+
+
+async def test_aiport_failing_source_moves_its_channels_to_another_stream(tmp_path: Path, monkeypatch):
+    """A Medium/Low source whose relay keeps failing is dropped; its channels move to the next fitting one."""
+    from keystone.aiport_onvif import StreamProfile
+
+    main = StreamProfile("rtsp://192.0.2.9:8554/cam", 1920, 1080, 15)
+    sub = StreamProfile("rtsp://192.0.2.9:8554/cam-sub", 640, 360, 15)
+
+    async def fake_discover(url: str):
+        return [main, sub]
+
+    svc = _onvif_service(tmp_path, monkeypatch, fake_discover)
+    await svc._handle_onvif_stream_control(
+        {"deviceID": "AABBCC001122", "streaming": True, "streamUrl": main.url, "fps": 15, "audio": False}
+    )
+    cam = svc._cameras["AABBCC001122"]
+    try:
+        await cam.discovery_task
+        for ch in ("video1", "video2", "video3"):
+            await svc._handle_change_video_settings(_open_channel(ch))
+        sub_relay = cam.source_relays[sub.url]
+        assert set(sub_relay.active_channels) == {"video2", "video3"}
+
+        assert sub_relay.max_consecutive_failures == aiport.SOURCE_FAILOVER_FAILURES
+        sub_relay._on_unavailable()  # what the relay's retry loop calls once it gives up
+        await asyncio.gather(*cam.failover_tasks)
+        assert cam.failed_sources == {sub.url} and cam.source_relays == {}
+        assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+
+        # Rediscovery that finds different profiles gives the source another try
+        cam.discovery_task = asyncio.current_task()
+        await svc._apply_discovery(cam, main.url, svc._state_epoch, [main, sub, StreamProfile(sub.url + "2", 1280, 720, 15)])
+        assert cam.failed_sources == set()
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_onvif_discovery_answers_http_digest_when_ws_security_is_refused(monkeypatch):
+    """A camera that rejects WS-Security gets the same requests unsigned, with an HTTP Digest answer."""
+    import hashlib
+
+    from keystone import aiport_onvif as m
+
+    challenge = 'Digest realm="cam", qop="auth", nonce="n1", opaque="o1"'
+    seen: list[tuple[bool, bool]] = []
+
+    def reply(body: str) -> str:
+        wrap = '<e xmlns:tds="urn:tds" xmlns:tt="urn:tt" xmlns:trt="urn:trt">{}</e>'
+        if "GetCapabilities" in body:
+            return wrap.format("<tds:Media><tt:XAddr>http://192.0.2.9/onvif/media</tt:XAddr></tds:Media>")
+        if "GetProfiles" in body:
+            return wrap.format('<trt:Profiles token="m"><tt:VideoEncoderConfiguration><tt:Encoding>H264</tt:Encoding>'
+                               "<tt:Width>1920</tt:Width><tt:Height>1080</tt:Height></tt:VideoEncoderConfiguration></trt:Profiles>")
+        return wrap.format("<tt:Uri>rtsp://192.0.2.9/live</tt:Uri>")
+
+    def check_digest(auth: str, uri: str) -> bool:
+        p = dict(part.strip().split("=", 1) for part in auth.removeprefix("Digest ").split(","))
+        p = {k: v.strip('"') for k, v in p.items()}
+        md5 = lambda v: hashlib.md5(v.encode()).hexdigest()  # noqa: E731
+        expected = md5(f"{md5('u:cam:p')}:n1:{p['nc']}:{p['cnonce']}:auth:{md5('POST:' + uri)}")
+        return p["uri"] == uri and p["response"] == expected and p["opaque"] == "o1"
+
+    class Resp:
+        def __init__(self, status: int, text: str = "", challenges: tuple[str, ...] = ()):
+            async def iter_chunked(n: int):
+                yield text.encode()
+            self.status, self.content = status, SimpleNamespace(iter_chunked=iter_chunked)
+            self.headers = SimpleNamespace(getall=lambda name, default: list(challenges) or default)
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+
+    class Session:
+        def __init__(self, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+        def post(self, url, data, headers, allow_redirects):
+            body = data.split("<s:Body>")[1].split("</s:Body>")[0]
+            signed, auth = "<Security" in data, headers.get("Authorization", "")
+            seen.append((signed, bool(auth)))
+            if "GetSystemDateAndTime" in body:
+                return Resp(500)
+            if signed:
+                return Resp(400)  # this camera rejects WS-Security outright
+            if not auth:
+                return Resp(401, challenges=(challenge,))
+            return Resp(200, reply(body)) if check_digest(auth, URL(url).path) else Resp(401)
+
+    monkeypatch.setattr(m, "_probe_device_service", lambda host, timeout: "http://192.0.2.9/onvif/device_service")
+    monkeypatch.setattr(m.aiohttp, "ClientSession", Session)
+    profiles = await m.discover_stream_profiles("rtsp://u:p@192.0.2.9/live")
+    assert [(p.url, p.width) for p in profiles] == [("rtsp://u:p@192.0.2.9/live", 1920)]
+    assert (False, True) in seen
+    assert m.digest_authorization(['Basic realm="x"'], method="POST", uri="/", username="u", password="p") is None

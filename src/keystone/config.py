@@ -473,6 +473,12 @@ class AiPortConfig:
     detector_threads: int = 2
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
+    # ALL or comma-separated Protect camera device IDs whose relay sends no audio to Protect
+    # (works around Protect's RTSPS restream audio timestamp jump, seeARMS/keystone#241)
+    relay_audio_off: str = ""
+    # ALL or comma-separated Protect camera device IDs that serve one camera stream: Medium and
+    # Low are downscaled from it on the CPU instead of opening the camera's other streams
+    single_stream: str = ""
     camera_motion_events: str = "off"
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
@@ -1395,6 +1401,8 @@ def load_config(
         ("AIPORT_THUMBNAIL_PRIORITY", cfg.aiport, "thumbnail_priority", _as_str_list),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
+        ("AIPORT_RELAY_AUDIO_OFF", cfg.aiport, "relay_audio_off", str),
+        ("AIPORT_SINGLE_STREAM", cfg.aiport, "single_stream", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
         ("AIPORT_MOTION_CROPS", cfg.aiport, "motion_crops", int),

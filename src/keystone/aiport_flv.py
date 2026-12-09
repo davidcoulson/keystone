@@ -920,6 +920,10 @@ class LocalFlvSubscription:
         if self.closed:
             return
         if self._queued_bytes + len(data) > _LOCAL_QUEUE_BYTES or self._queue.full():
+            LOG.warning(
+                "Local FLV subscriber for %s fell behind (%d tags, %d bytes queued); closing it",
+                self._relay.device_id, self._queue.qsize(), self._queued_bytes,
+            )
             self.overflowed = True
             self.close(source_ended=True)
             return
@@ -1007,8 +1011,17 @@ class FlvStreamRelay:
         vaapi_transcode: VaapiTranscode | None = None,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
+        scale_source: Callable[[], FlvStreamRelay | None] | None = None,
+        scale: tuple[int, int] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        # Scaled mode: read another relay's video (no camera session) and re-encode it at
+        # `scale` on the CPU, so Protect's Medium/Low channels cost no extra camera stream.
+        self.scale_source = scale_source if scale else None
+        self.scale = scale
+        if self.scale_source is not None:
+            include_audio = False
+            camera_clock = False
         self._vaapi_transcode = vaapi_transcode
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
@@ -1488,6 +1501,11 @@ class FlvStreamRelay:
             self._cqp_fallback_needed = False
             self._clock_startup_failed = False
             delay = 1.0
+            watcher = (
+                asyncio.create_task(self._watch_for_audio())
+                if self.include_audio and not self._use_audio
+                else None
+            )
             try:
                 await self._stream_once()
                 if self._audio_upgrade_pending:
@@ -1626,6 +1644,10 @@ class FlvStreamRelay:
                         delay,
                     )
             finally:
+                if watcher is not None:
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
                 self.running = False
                 self._stream_has_audio = False
                 audio_upgraded = self._audio_upgrade_pending
@@ -1638,6 +1660,54 @@ class FlvStreamRelay:
         self._media_changed.set()
         if self.unavailable and not self._stopped and self._on_unavailable is not None:
             self._on_unavailable()
+
+    async def _watch_for_audio(self) -> None:
+        """While streaming video-only after an audio timeout, check the camera's audio in the
+        background and restart the stream with audio once it is back.
+
+        A steady video-only stream never reconnects, so without this the relay would stay
+        silent until a restart. The probe opens a short extra session, so the Protect stream
+        is only interrupted once audio is known to work.
+        """
+        while not self._stopped:
+            await asyncio.sleep(max(1.0, self._next_audio_retry_mono - time.monotonic()))
+            if not self._stream_established:
+                continue
+            if await self._probe_audio():
+                LOG.info(
+                    "FLV relay for %s (%s): camera audio is back; reconnecting with audio",
+                    self.device_id,
+                    self.stream_name or ",".join(self._sinks),
+                )
+                self._next_audio_retry_mono = 0.0
+                proc = self._proc
+                if proc is not None and proc.returncode is None:
+                    self._audio_upgrade_pending = True
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                return
+            self._audio_header_failures += 1
+            self._next_audio_retry_mono = time.monotonic() + min(
+                self.audio_retry_max_cooldown,
+                self.audio_retry_cooldown * (2 ** min(self._audio_header_failures - 1, 4)),
+            )
+
+    async def _probe_audio(self) -> bool:
+        """True when the camera delivers a couple of seconds of audio within the header timeout."""
+        proc = await asyncio.create_subprocess_exec(
+            self.ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-rtsp_transport", "tcp", "-i", self.rtsp_url,
+            "-map", "0:a:0", "-t", "2", "-f", "null", "-",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            return await asyncio.wait_for(proc.wait(), self.audio_header_timeout + 2.0) == 0
+        except TimeoutError:
+            return False
+        finally:
+            await terminate_process(proc)
 
     def _write_to_sink(self, sink: _FlvChannelSink, data: bytes) -> bool:
         writer = sink.writer
@@ -1752,7 +1822,35 @@ class FlvStreamRelay:
         )
         return True
 
+    async def _stream_scaled(self) -> None:
+        """Re-encode the source relay's FLV video at `scale` with x264 (the camera is not opened)."""
+        assert self.scale is not None and self.scale_source is not None
+        width, height = self.scale
+        kbps = max(300, width * height * 2 // 1000)  # ~1.8 Mbps at 720p, ~460 kbps at 360p
+        args = [
+            self.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+nobuffer",
+            "-threads", "2", "-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0", "-map", "0:v:0",
+            # CPU, not VA-API: a small iGPU already busy with transcodes and detection fell
+            # behind at ~12 fps, while x264 does a 640px stream in ~0.1 core.
+            "-vf", f"scale={width}:{height}:flags=fast_bilinear",
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-threads", "1",
+            "-profile:v", "high", "-bf", "0",
+            "-b:v", f"{kbps}k", "-maxrate", f"{kbps * 3 // 2}k", "-bufsize", f"{kbps * 2}k",
+            "-force_key_frames", "source",
+            "-tag:v", str(_FLV_AVC_CODEC_TAG), "-an",
+            "-f", "flv", "-flvflags", "no_duration_filesize",
+            "-metadata", f"streamName={_STREAM_NAME_PLACEHOLDER}", "pipe:1",
+        ]
+        self._stream_has_audio = False
+        source = self.scale_source()
+        if source is None:
+            raise RuntimeError("source relay is not running")
+        await self._stream_flv(args, feed=source.subscribe_local())
+
     async def _stream_once(self) -> None:
+        if self.scale_source is not None:
+            await self._stream_scaled()
+            return
         transcode = self._vaapi_transcode if self.transcoding else None
         args = [
             self.ffmpeg_path,
@@ -1865,17 +1963,33 @@ class FlvStreamRelay:
                 self._clock_backoff = 1.0
                 self._clock_retry_at = 0.0
 
-    async def _stream_flv(self, args: list[str], *, probe_write: BinaryIO | None = None) -> None:
+    async def _stream_flv(
+        self,
+        args: list[str],
+        *,
+        probe_write: BinaryIO | None = None,
+        feed: LocalFlvSubscription | None = None,
+    ) -> None:
         # Dial all registered sinks concurrently while ffmpeg starts pulling RTSP
         for sink in list(self._sinks.values()):
             self._maybe_start_sink_connect(sink)
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdin=asyncio.subprocess.PIPE if feed is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
+            )
+        except BaseException:
+            if feed is not None:
+                feed.close()
+            raise
+        feeder: asyncio.Task[None] | None = None
+        if feed is not None:
+            assert proc.stdin is not None
+            feeder = asyncio.create_task(feed.feed(proc.stdin))
         self._proc = proc
         if probe_write is not None:
             probe_write.close()
@@ -2140,6 +2254,11 @@ class FlvStreamRelay:
         finally:
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))
+            if feed is not None:
+                feed.close()
+            if feeder is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(feeder, timeout=1.0)
             await terminate_process(proc)
             self._proc = None
             if self._stopped:

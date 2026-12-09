@@ -281,6 +281,22 @@ To try camera-based timestamps for AI Port detections, set `aiport.camera_clock:
 
 If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
 
+## Channel streams [#channel-streams]
+
+Protect pairs an ONVIF camera with one stream URL. Keystone asks that camera for its other H.264 streams over ONVIF (WS-Discovery to the stream host, then `GetProfiles` / `GetStreamUri`) and sends each Protect channel the stream that fits it. Discovery runs in the background after pairing, signs its requests with the paired camera's credentials and answers HTTP Digest when the camera asks for it. It needs UDP `3702` and the camera's ONVIF HTTP port from Keystone to the camera.
+
+- `video1` (High) always carries the paired stream.
+- `video2` (Medium) and `video3` (Low) each get the largest stream that fits 1280×720 and 640×360, or the camera's smallest stream when none fits. Keystone reports each stream's real size and frame rate to Protect and on the dashboard.
+- Each stream is copied, never transcoded, except an H.265 paired stream, which Keystone re-encodes to H.264 with VA-API where it can.
+- If a discovered stream fails three times in a row, its channels move to the next fitting stream or the paired one until discovery finds different streams.
+- If discovery fails, or no stream matches the paired URL, every channel carries the paired stream, advertised at the nominal Medium and Low sizes. Cameras paired through Protect's own restream (older UniFi cameras) skip discovery.
+
+To serve Medium and Low from one camera stream (for cameras that allow few RTSP sessions), set `aiport.single_stream` to `ALL` or a comma-separated list of camera device IDs. Keystone then re-encodes the paired stream at 1280 and 640 pixels wide on the CPU (libx264) instead of opening the camera's other streams.
+
+To keep audio out of Protect's relay for a camera, list it in `aiport.relay_audio_off` (`ALL` or device IDs). Protect's RTSPS restream of a relayed camera with audio can jump its timestamps ([seeARMS/keystone#241](https://github.com/seeARMS/keystone/issues/241)), which breaks RTSPS clients such as Home Assistant. Sound detection still uses the camera's audio.
+
+**Live view stops after one frame.** One setup paired cameras through an ONVIF bridge that re-encoded with NVIDIA NVENC. Recordings worked, but Protect's web live view showed a single frame and then nothing. NVENC put a timing SEI NAL unit (type 6) before every picture, and Protect's WebRTC path delivered those SEI units as frames of their own. Removing SEI where the bridge encodes the stream restored live view, with FFmpeg's `-bsf:v filter_units=remove_types=6` after each `h264_nvenc` output. Keystone relays each access unit unchanged and needs no change for this. Only strip SEI if you see this symptom.
+
 ## Camera names [#camera-names]
 
 Without a Protect API key, the dashboard shows paired cameras by MAC address. To show Protect names alongside MAC addresses:

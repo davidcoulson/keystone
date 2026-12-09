@@ -40,6 +40,8 @@ aiport:
   detector_threads: 2
   detect_fps: 1.0
   # camera_clock: ALL                # Experimental: ALL or one camera device ID
+  # relay_audio_off: ALL            # ALL or camera device IDs whose relay sends no audio to Protect
+  # single_stream: ALL               # ALL or camera device IDs: downscale Medium/Low from the paired stream
   camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
   # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
