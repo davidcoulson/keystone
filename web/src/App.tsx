@@ -14,7 +14,7 @@ import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import { animalCameras, type AnimalSummary } from "@/lib/animals"
 import type { FeedItem, ServiceId } from "@/lib/derive"
-import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
+import { deriveAllCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
 
 export default function App() {
   const data = useKeystoneData()
@@ -35,7 +35,7 @@ export default function App() {
     () => deriveServices(status, events, feed, showAnimals ? animals : undefined),
     [status, events, feed, showAnimals, animals],
   )
-  const cameras = useMemo(() => deriveCameras(status), [status])
+  const { cameras, unreachable: unreachablePorts } = useMemo(() => deriveAllCameras(status), [status])
   const health = useMemo(() => overallHealth(services), [services])
   const accel = useMemo(() => detectAcceleration(status), [status])
 
@@ -91,6 +91,7 @@ export default function App() {
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}
+            unreachablePorts={unreachablePorts}
           />
           {showAnimals && <Animals onSummary={setAnimals} cameras={animalCameras(status.cameras, cameras, feed)} refreshAt={data.lastUpdated} />}
           <Activity

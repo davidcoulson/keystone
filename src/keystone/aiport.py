@@ -1250,6 +1250,7 @@ class AiPortService:
         now = time.monotonic()
         return {
             "enabled": True,
+            "hostname": self.config.aiport.hostname,
             "model": self.config.aiport.model,
             "sysid": self.config.aiport.sysid,
             "mac": self.mac,
