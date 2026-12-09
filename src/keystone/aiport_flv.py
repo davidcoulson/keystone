@@ -1046,7 +1046,6 @@ class FlvStreamRelay:
         self._gop_anchors: list[tuple[int, int]] = []
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
-        self._probe_waiters = 0
         self.max_consecutive_failures = max(0, int(max_consecutive_failures))
         self._on_unavailable = on_unavailable
         self._camera_clock_enabled = camera_clock
@@ -1118,12 +1117,7 @@ class FlvStreamRelay:
 
     @property
     def has_local_consumers(self) -> bool:
-        return bool(
-            self._local_subscribers
-            or self._snapshot_waiters
-            or self._probe_waiters
-            or self._local_consumers_wanted()
-        )
+        return bool(self._local_subscribers or self._snapshot_waiters or self._local_consumers_wanted())
 
     def subscribe_local(self, *, video: bool = True, audio: bool = False) -> LocalFlvSubscription:
         if video == audio:
@@ -1210,35 +1204,6 @@ class FlvStreamRelay:
         finally:
             self._snapshot_waiters -= 1
         return None
-
-    @contextlib.contextmanager
-    def hold_probe(self) -> Iterator[None]:
-        """Keep the relay's upstream active while probing and handing off sinks."""
-        self._probe_waiters += 1
-        try:
-            yield
-        finally:
-            self._probe_waiters -= 1
-
-    async def wait_until_ready(
-        self, *, timeout: float = 15.0, max_failures: int = 2
-    ) -> bool:
-        """Wait until the relay emits an AVC sequence header and keyframe, or fails."""
-        with self.hold_probe():
-            if not self._stopped:
-                self.start()
-            try:
-                async with asyncio.timeout(timeout):
-                    while not self._stopped and not self.avc_incompatible and not self.unavailable:
-                        if self._keyframe is not None and self._avc_sequence is not None:
-                            return True
-                        if max_failures > 0 and self._consecutive_failures >= max_failures:
-                            return False
-                        self._media_changed.clear()
-                        await self._media_changed.wait()
-            except TimeoutError:
-                pass
-        return False
 
     def channel_status(self) -> dict[str, dict[str, object]]:
         return {

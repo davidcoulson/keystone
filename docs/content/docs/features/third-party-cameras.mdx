@@ -281,14 +281,6 @@ To try camera-based timestamps for AI Port detections, set `aiport.camera_clock:
 
 If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
 
-## ONVIF sub-stream relay [#substreams]
-
-Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries the camera's ONVIF Media service to find a lower-resolution H.264 sub-stream for Protect's `video2` (Medium/live grid) and `video3` (Low) channels, while keeping `video1` (High/recording) and local AI analysis on the full main stream.
-
-Keystone looks for the ONVIF service on ports 80, 8000, 8080 and 2020 (TP-Link Tapo), or 443 and 8443 for cameras paired over `rtsps://`. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay.
-
-Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable sub-stream discovery on single-session Wi-Fi cameras.
-
 ## Camera names [#camera-names]
 
 Without a Protect API key, the dashboard shows paired cameras by MAC address. To show Protect names alongside MAC addresses:
