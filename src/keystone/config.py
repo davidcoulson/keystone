@@ -635,10 +635,8 @@ class AiPortConfig:
     audio_alarms_cooldown_ms: int = 5000
     audio_alarms_max_event_seconds: float = 90.0
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
-    # Initial FLV audio header wait before falling back to video-only (retried on reconnect).
+    # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
     flv_audio_header_timeout: float = 15.0
-    # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
-    substream_discovery: bool = True
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -990,10 +988,6 @@ class Config:
             self.aiport.motion_jpeg_draft = _as_bool(draft)
         if not isinstance(self.aiport.motion_jpeg_draft, bool):
             raise ValueError("aiport.motion_jpeg_draft must be a boolean")
-        if isinstance(self.aiport.substream_discovery, str):
-            self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
-        if not isinstance(self.aiport.substream_discovery, bool):
-            raise ValueError("aiport.substream_discovery must be a boolean")
         for key in ("transcode_bitrate_kbps", "transcode_maxrate_kbps"):
             value = getattr(self.aiport, key)
             if isinstance(value, str) and value.strip().isdecimal():
@@ -1637,7 +1631,6 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
-        ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_TRANSCODE_BITRATE_KBPS", cfg.aiport, "transcode_bitrate_kbps", int),
         ("AIPORT_TRANSCODE_MAXRATE_KBPS", cfg.aiport, "transcode_maxrate_kbps", int),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
