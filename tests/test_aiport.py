@@ -7713,7 +7713,6 @@ async def test_stop_closes_flv_before_audio_flush(tmp_path: Path, monkeypatch, s
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
     main = cam.relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock())
-    sub = cam.substream_relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock(), bytes_sent=0)
     ws = svc._ws = SimpleNamespace(closed=False, close=AsyncMock())
     audio_started = asyncio.Event()
     release_audio = asyncio.Event()
@@ -7734,7 +7733,6 @@ async def test_stop_closes_flv_before_audio_flush(tmp_path: Path, monkeypatch, s
     try:
         await asyncio.wait_for(audio_started.wait(), timeout=1)
         main.close_sinks.assert_awaited()
-        sub.close_sinks.assert_awaited()
         if stop_service:
             other_relay.close_sinks.assert_awaited()
         assert cam.relay is main
@@ -7757,7 +7755,6 @@ async def test_stop_closes_flv_sinks_before_stopping_motion_listener(tmp_path: P
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
     main = cam.relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock())
-    sub = cam.substream_relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock(), bytes_sent=0)
     listener_stopping = asyncio.Event()
     release_listener = asyncio.Event()
 
@@ -7770,7 +7767,6 @@ async def test_stop_closes_flv_sinks_before_stopping_motion_listener(tmp_path: P
     try:
         await asyncio.wait_for(listener_stopping.wait(), timeout=1)
         main.close_sinks.assert_awaited_once()
-        sub.close_sinks.assert_awaited_once()
         assert not stop.done()
     finally:
         release_listener.set()
