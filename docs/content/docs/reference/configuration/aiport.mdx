@@ -44,6 +44,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `camera_clock` | empty | `KEYSTONE_AIPORT_CAMERA_CLOCK` | Experimental camera-based timestamps: `ALL`, or one camera device ID (quote it in YAML). Empty uses the default timing. Replaces the development variable `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`. See [Detection timing](/docs/features/third-party-cameras/#detection-timing). |
 | `relay_audio_off` | empty | `KEYSTONE_AIPORT_RELAY_AUDIO_OFF` | `ALL` or comma-separated camera device IDs whose relay sends no audio to Protect. See [Channel streams](/docs/features/third-party-cameras/#channel-streams). |
 | `single_stream` | empty | `KEYSTONE_AIPORT_SINGLE_STREAM` | `ALL` or comma-separated camera device IDs that serve Medium and Low by downscaling the paired stream on the CPU. See [Channel streams](/docs/features/third-party-cameras/#channel-streams). |
+| `h265_passthrough` | `false` | `KEYSTONE_AIPORT_H265_PASSTHROUGH` | Send H.265 (HEVC) camera streams to Protect without re-encoding. Needs FFmpeg 6.1 or newer. H.264 cameras are unaffected. See [H.265 passthrough](/docs/cameras/#h265). |
 | `flv_audio_header_timeout` | `15` | `KEYSTONE_AIPORT_FLV_AUDIO_HEADER_TIMEOUT` | Seconds to wait for the initial FLV audio header before falling back to video-only (retried on reconnect). Range `2`–`120`. |
 
 ## Camera motion events [#aiport-camera-motion]

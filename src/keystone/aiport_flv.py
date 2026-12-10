@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import islice
-from typing import BinaryIO
+from typing import BinaryIO, NoReturn
 from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import MAX_PENDING_FRAMES, CameraClock
@@ -80,6 +80,23 @@ _AAC_FRAME_SAMPLES = 1024
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
+# Without a forced AVC tag, FFmpeg names the codec its FLV muxer cannot carry (H.265 before FFmpeg 6.1).
+_FLV_CODEC_REJECTION = "not compatible with flv"
+_CODEC_REJECTIONS = (_FLV_AVC_TAG_REJECTION, _FLV_CODEC_REJECTION)
+# Enhanced RTMP video tags, as FFmpeg muxes H.265: bit 7, frame type, packet type, then a FourCC.
+_HEVC_FOURCC = b"hvc1"
+_EX_SEQUENCE_START = 0
+_EX_CODED_FRAMES = 1  # Carries a 24-bit composition time before the NAL units
+_EX_CODED_FRAMES_X = 3  # Composition time 0
+_HEVC_PARAMETER_SETS = (32, 33, 34)  # VPS, SPS and PPS NAL unit types
+# Protect's ingest reads H.265 only in Ubiquiti's own FLV framing, not Enhanced RTMP or codec ID 12:
+# codec ID 8, a config tag of 0x68 0x01 plus the 16-bit-length-prefixed VPS, SPS and PPS, and frames
+# laid out like AVC ones (frame type and codec ID, 0x01, composition time, NAL units).
+_UBNT_HEVC_CODEC_ID = 8
+_UBNT_HEVC_CONFIG = bytes([0x68, 0x01])
+# Keyframes to wait for in-band parameter sets before giving up on an incomplete H.265 configuration.
+_HEVC_PARAMETER_SET_KEYFRAMES = 3
+_TAG_READ_TIMEOUT = 20.0
 # The relay maps video first, so the optional audio output is 0:1.
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
     r"^Error initializing output stream 0:1\b"
@@ -504,6 +521,134 @@ def inband_sps_dimensions(data: bytes, *, nal_length_size: int = 4) -> tuple[int
     except ValueError:
         return None
     return None
+
+
+def hevc_packet_type(data: bytes) -> int | None:
+    """Return the Enhanced RTMP packet type of an H.265 video tag body, or None for any other tag."""
+    if len(data) >= 5 and data[0] & 0x80 and data[1:5] == _HEVC_FOURCC:
+        return data[0] & 0x0F
+    return None
+
+
+def _hvcc_parameter_sets(hvcc: bytes) -> dict[int, list[bytes]]:
+    """Return the NAL units of an HEVCDecoderConfigurationRecord by NAL unit type."""
+    sets: dict[int, list[bytes]] = {}
+    pos = 23
+    try:
+        for _ in range(hvcc[22]):
+            nal_type, count = hvcc[pos] & 0x3F, int.from_bytes(hvcc[pos + 1:pos + 3], "big")
+            pos += 3
+            for _ in range(count):
+                end = pos + 2 + int.from_bytes(hvcc[pos:pos + 2], "big")
+                if end > len(hvcc):
+                    return {}
+                sets.setdefault(nal_type, []).append(hvcc[pos + 2:end])
+                pos = end
+    except IndexError:
+        return {}
+    return sets
+
+
+def ubnt_hevc_config(hvcc: bytes) -> bytes | None:
+    """Build Protect's H.265 config tag body from an hvcC, or None while a VPS, SPS or PPS is missing."""
+    sets = _hvcc_parameter_sets(hvcc)
+    if not all(sets.get(nal_type) for nal_type in _HEVC_PARAMETER_SETS):
+        return None
+    return _UBNT_HEVC_CONFIG + b"".join(
+        len(sets[nal_type][0]).to_bytes(2, "big") + sets[nal_type][0] for nal_type in _HEVC_PARAMETER_SETS
+    )
+
+
+def ubnt_hevc_frame(data: bytes, packet_type: int) -> bytes:
+    """Rewrite an Enhanced RTMP H.265 coded-frames tag body in Protect's framing."""
+    head = bytes([(data[0] & 0x70) | _UBNT_HEVC_CODEC_ID, 0x01])
+    if packet_type == _EX_CODED_FRAMES:
+        return head + data[5:]
+    return head + b"\x00\x00\x00" + data[5:]
+
+
+def hvcc_with_inband_parameter_sets(hvcc: bytes, nalus: bytes) -> bytes | None:
+    """Return ``hvcc`` with the VPS, SPS and PPS of a keyframe's NAL units, or None if still incomplete."""
+    sets = _hvcc_parameter_sets(hvcc)
+    found: dict[int, list[bytes]] = {}
+    try:
+        for start, end, _ in _avc_nal_units(nalus, 0, len(nalus), 4):
+            if (nal_type := (nalus[start + 4] >> 1) & 0x3F) in _HEVC_PARAMETER_SETS:
+                found.setdefault(nal_type, []).append(nalus[start + 4:end])
+    except ValueError:
+        return None
+    sets.update(found)
+    if len(hvcc) < 23 or not all(sets.get(nal_type) for nal_type in _HEVC_PARAMETER_SETS):
+        return None
+    out = bytearray(hvcc[:22]) + bytes([len(_HEVC_PARAMETER_SETS)])
+    for nal_type in _HEVC_PARAMETER_SETS:
+        out += bytes([0x80 | nal_type]) + len(sets[nal_type]).to_bytes(2, "big")
+        for nal in sets[nal_type]:
+            out += len(nal).to_bytes(2, "big") + nal
+    return bytes(out)
+
+
+_HEVC_METADATA_CODEC = b"videocodecid" + _amf0_number(int.from_bytes(_HEVC_FOURCC, "big"))
+_UBNT_HEVC_METADATA_CODEC = b"videocodecid" + _amf0_number(_UBNT_HEVC_CODEC_ID)
+
+
+def _protect_metadata(data: bytes) -> bytes:
+    """Return onMetaData with FFmpeg's H.265 FourCC ``videocodecid`` replaced by Protect's codec ID."""
+    return data.replace(_HEVC_METADATA_CODEC, _UBNT_HEVC_METADATA_CODEC)
+
+
+class _FlvTagReader:
+    """Read FFmpeg's FLV tags, completing H.265 sequence headers that lack parameter sets.
+
+    A camera that leaves ``sprop-vps`` out of its SDP gives FFmpeg a decoder configuration without
+    a VPS, and the sets then arrive only in-band with each keyframe. Such a sequence header is held
+    until a keyframe supplies them; frames before that keyframe are dropped, as are Enhanced RTMP
+    packets that carry no picture (colour metadata, sequence end).
+    """
+
+    def __init__(self, stream: asyncio.StreamReader, *, hevc: bool) -> None:
+        self._stream = stream
+        self._hevc = hevc
+        self._held_sequence: tuple[bytes, bytes] | None = None  # Tag header and body
+        self._keyframes_without_sets = 0
+        self._next: tuple[bytes, bytes] | None = None
+
+    async def read(self) -> tuple[bytes, bytes]:
+        """Return the next tag as its 11-byte header and its body plus PreviousTagSize."""
+        if self._next is not None:
+            tag, self._next = self._next, None
+            return tag
+        while True:
+            header = await asyncio.wait_for(self._stream.readexactly(11), timeout=_TAG_READ_TIMEOUT)
+            size = int.from_bytes(header[1:4], "big")
+            body = await asyncio.wait_for(self._stream.readexactly(size + 4), timeout=_TAG_READ_TIMEOUT)
+            packet_type = hevc_packet_type(body) if self._hevc and header[0] == _FLV_VIDEO and size >= 5 else None
+            if packet_type is None:
+                return header, body
+            if packet_type == _EX_SEQUENCE_START:
+                if ubnt_hevc_config(body[5:-4]) is not None:
+                    self._held_sequence = None
+                    return header, body
+                self._held_sequence = header, body[:-4]
+                self._keyframes_without_sets = 0
+            elif packet_type not in (_EX_CODED_FRAMES, _EX_CODED_FRAMES_X):
+                continue
+            elif self._held_sequence is None:
+                return header, body
+            elif body[0] & 0x70 == 0x10:
+                sequence_header, held = self._held_sequence
+                nalus = body[8 if packet_type == _EX_CODED_FRAMES else 5:-4]
+                hvcc = hvcc_with_inband_parameter_sets(held[5:], nalus)
+                if hvcc is None:
+                    self._keyframes_without_sets += 1
+                    if self._keyframes_without_sets >= _HEVC_PARAMETER_SET_KEYFRAMES:
+                        raise RuntimeError("H.265 stream carries no VPS, SPS and PPS")
+                    continue
+                self._held_sequence = None
+                self._next = header, body
+                ts_ms = int.from_bytes(sequence_header[4:7], "big") | sequence_header[7] << 24
+                tag = build_flv_tag(_FLV_VIDEO, held[:5] + hvcc, ts_ms, extended=False)
+                return tag[:11], tag[11:]
 
 
 def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
@@ -1013,8 +1158,10 @@ class FlvStreamRelay:
         on_unavailable: Callable[[], None] | None = None,
         scale_source: Callable[[], FlvStreamRelay | None] | None = None,
         scale: tuple[int, int] | None = None,
+        h265_passthrough: bool = False,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        self._h265_passthrough = h265_passthrough
         # Scaled mode: read another relay's video (no camera session) and re-encode it at
         # `scale` on the CPU, so Protect's Medium/Low channels cost no extra camera stream.
         self.scale_source = scale_source if scale else None
@@ -1847,6 +1994,26 @@ class FlvStreamRelay:
             raise RuntimeError("source relay is not running")
         await self._stream_flv(args, feed=source.subscribe_local())
 
+    def _reject_source(self, cause: BaseException | None = None) -> NoReturn:
+        """Re-encode a source Protect cannot take as it is, or stop the relay with the reason."""
+        if self._vaapi_transcode is not None and not self.transcoding:
+            self.transcoding = True
+            LOG.info(
+                "FLV relay for %s: source is not H.264, re-encoding with VA-API (%s)",
+                self.device_id, self._vaapi_transcode.device,
+            )
+            raise _TranscodeSwitch from cause
+        self.avc_incompatible = True
+        if self._h265_passthrough:
+            raise RuntimeError(
+                "AI Port live view and recording require H.264 (AVC) or H.265 (HEVC), and relaying "
+                "H.265 needs FFmpeg 6.1 or newer. Set the camera's main stream encoding to H.264"
+            ) from cause
+        raise RuntimeError(
+            "AI Port live view and recording require H.264 (AVC). "
+            "Set the camera's main stream encoding to H.264"
+        ) from cause
+
     async def _stream_once(self) -> None:
         if self.scale_source is not None:
             await self._stream_scaled()
@@ -1891,11 +2058,12 @@ class FlvStreamRelay:
             args.extend(["-force_key_frames", "source"])
         else:
             args.extend(["-c:v", "copy"])
-        args.extend([
-            # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
-            "-tag:v",
-            str(_FLV_AVC_CODEC_TAG),
-        ])
+        if transcode is not None or not self._h265_passthrough:
+            args.extend([
+                # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
+                "-tag:v",
+                str(_FLV_AVC_CODEC_TAG),
+            ])
         self._stream_has_audio = self._should_transcode_audio()
         if self._stream_has_audio:
             args.extend([
@@ -2021,19 +2189,8 @@ class FlvStreamRelay:
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
                 if self._audio_upgrade_pending:
                     return
-                if _FLV_AVC_TAG_REJECTION in self._last_stderr:
-                    if self._vaapi_transcode is not None and not self.transcoding:
-                        self.transcoding = True
-                        LOG.info(
-                            "FLV relay for %s: source is not H.264, re-encoding with VA-API (%s)",
-                            self.device_id, self._vaapi_transcode.device,
-                        )
-                        raise _TranscodeSwitch from exc
-                    self.avc_incompatible = True
-                    raise RuntimeError(
-                        "AI Port live view and recording require H.264 (AVC). "
-                        "Set the camera's main stream encoding to H.264"
-                    ) from exc
+                if any(rejection in self._last_stderr for rejection in _CODEC_REJECTIONS):
+                    self._reject_source(exc)
                 if self._stream_has_audio and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr):
                     raise _AudioHeaderError(
                         "FFmpeg could not initialize audio before writing the FLV header"
@@ -2054,16 +2211,18 @@ class FlvStreamRelay:
             sequence_dims: tuple[int, int] | None = None
             avc_nal_length_size = 4
             logged_nal_strip = False
+            logged_h265 = False
             gop_tags: list[tuple[int, bytes]] = []
             gop_bytes = 0
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
             last_video_mono = time.monotonic()
+            tags = _FlvTagReader(proc.stdout, hevc=self._h265_passthrough)
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
             ):
-                tag_hdr = await asyncio.wait_for(proc.stdout.readexactly(11), timeout=20.0)
+                tag_hdr, body_and_prev = await tags.read()
                 tag_type = tag_hdr[0]
                 data_size = (tag_hdr[1] << 16) | (tag_hdr[2] << 8) | tag_hdr[3]
                 ts_ms = (
@@ -2071,9 +2230,6 @@ class FlvStreamRelay:
                     | (tag_hdr[4] << 16)
                     | (tag_hdr[5] << 8)
                     | tag_hdr[6]
-                )
-                body_and_prev = await asyncio.wait_for(
-                    proc.stdout.readexactly(data_size + 4), timeout=20.0
                 )
                 data = body_and_prev[:-4]
 
@@ -2083,20 +2239,38 @@ class FlvStreamRelay:
                     raise TimeoutError(f"no video for {_VIDEO_STALL_TIMEOUT_SECONDS:.0f}s while audio continues")
 
                 if tag_type == _FLV_SCRIPT:
-                    cached_metadata = data
+                    cached_metadata = _protect_metadata(data)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
-                            fixed = _rewrite_metadata_stream_name(data, sink.stream_name)
+                            fixed = _rewrite_metadata_stream_name(cached_metadata, sink.stream_name)
                             self._write_to_sink(
                                 sink, build_flv_tag(_FLV_SCRIPT, fixed, ts_ms)
                             )
                     continue
 
-                if tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x00:
-                    if data_size >= 10 and data[5] == 0x01:
-                        avc_nal_length_size = (data[9] & 0x03) + 1
-                    cached_avc_seq = normalize_avc_sequence_header(data)
-                    sequence_dims = avc_sequence_dimensions(cached_avc_seq)
+                # Local decoders read FFmpeg's own tags; only Protect's copy of H.265 is reframed.
+                hevc_packet = None
+                if tag_type == _FLV_VIDEO:
+                    hevc_packet = hevc_packet_type(data)
+                    if hevc_packet is None and data_size and (
+                        data[0] & 0x80 or data[0] & 0x0F != _FLV_AVC_CODEC_TAG
+                    ):
+                        self._reject_source()
+                    if hevc_packet is not None and not logged_h265:
+                        LOG.info("FLV relay for %s: passing H.265 through to Protect", self.device_id)
+                        logged_h265 = True
+
+                if hevc_packet == _EX_SEQUENCE_START or (
+                    tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x00
+                ):
+                    if hevc_packet is not None:
+                        cached_avc_seq = ubnt_hevc_config(data[5:])
+                        sequence_dims = None
+                    else:
+                        if data_size >= 10 and data[5] == 0x01:
+                            avc_nal_length_size = (data[9] & 0x03) + 1
+                        cached_avc_seq = normalize_avc_sequence_header(data)
+                        sequence_dims = avc_sequence_dimensions(cached_avc_seq)
                     if data != self._avc_sequence:
                         self._keyframe = None
                         self._keyframe_at = 0.0
@@ -2108,10 +2282,11 @@ class FlvStreamRelay:
                         self._gop_anchors.clear()
                     self._avc_sequence = data
                     self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False), ts_ms)
-                    seq_wire = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms)
-                    for sink in list(self._sinks.values()):
-                        if sink.initialized:
-                            self._write_to_sink(sink, seq_wire)
+                    if cached_avc_seq is not None:
+                        seq_wire = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms)
+                        for sink in list(self._sinks.values()):
+                            if sink.initialized:
+                                self._write_to_sink(sink, seq_wire)
                     continue
 
                 if (
@@ -2130,19 +2305,20 @@ class FlvStreamRelay:
                     continue
 
                 protect_data: bytes | None = data
-                if tag_type == _FLV_VIDEO:
+                if hevc_packet is not None:
+                    protect_data = ubnt_hevc_frame(data, hevc_packet)
+                elif tag_type == _FLV_VIDEO:
                     protect_data = strip_avc_aux_nalus(data, nal_length_size=avc_nal_length_size)
                     if protect_data is not data and not logged_nal_strip:
                         LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
                         logged_nal_strip = True
 
                 now_mono = time.monotonic()
+                # AVC and Ubiquiti H.265 keyframes both start with frame type 1 and packet type 0x01.
                 is_keyframe = (
                     tag_type == _FLV_VIDEO
-                    and data_size >= 2
-                    and data[0] == 0x17
-                    and data[1] == 0x01
                     and protect_data is not None
+                    and protect_data[:2] in (b"\x17\x01", b"\x18\x01")
                 )
                 if is_keyframe and sequence_dims is not None:
                     # Protect initializes live view from the sequence header sent at connect and
@@ -2288,7 +2464,7 @@ class FlvStreamRelay:
                 self._clock_startup_failed = True
 
             priority = 1  # Ordinary stderr, updated until a specific error is found.
-            if _FLV_AVC_TAG_REJECTION in text:
+            if any(rejection in text for rejection in _CODEC_REJECTIONS):
                 priority = 5
             elif _CQP_FALLBACK_ERROR_RE.search(text):
                 self._cqp_fallback_needed = True
