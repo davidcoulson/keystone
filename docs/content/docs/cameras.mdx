@@ -84,6 +84,18 @@ Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera sup
 
 If the H.265 main relay fails or transcoding is unavailable, High live view and recordings stop. Without an H.264 sub-stream, Protect's live view then only refreshes static snapshots. Detections can still work through direct RTSP analysis.
 
+### H.265 passthrough [#h265]
+
+Set `aiport.h265_passthrough: true` (or `KEYSTONE_AIPORT_H265_PASSTHROUGH=true`) to send H.265 (HEVC) streams to Protect as the camera encodes them, without re-encoding. Recordings then keep the camera's H.265 bitrate, and no GPU encoder is needed. H.264 cameras are relayed exactly as before.
+
+- It needs FFmpeg 6.1 or newer. The Docker images include it.
+- Protect's apps and browsers must be able to play H.265.
+- H.265 sub-streams are used for Medium and Low live view when the camera offers no H.264 sub-stream.
+- The camera's [own motion alarm](/docs/features/third-party-cameras/#camera-motion-events) reads H.264 only. Keep frame-based detection for a camera relayed as H.265.
+- Any other codec is still re-encoded to H.264 when a [VA-API encoder](/docs/hardware/intel/#va-api-transcoding) is available.
+
+The option is off by default.
+
 ### A main stream no larger than 3840 × 2160 [#resolution-limit]
 
 Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096 × 1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
