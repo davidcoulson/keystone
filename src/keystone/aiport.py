@@ -2654,6 +2654,7 @@ class AiPortService:
             local_only=cam.ui_stream,
             vaapi_transcode=self._relay_vaapi_transcode(),
             **failover,
+            h265_passthrough=self.config.aiport.h265_passthrough,
         )
         if paired:  # Late-alarm video buffer only on the camera's own stream
             relay.motion_video = cam.motion_video

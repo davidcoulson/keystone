@@ -646,6 +646,8 @@ class AiPortConfig:
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
     # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
     flv_audio_header_timeout: float = 15.0
+    # Send H.265 camera streams to Protect as they are instead of requiring H.264 or re-encoding.
+    h265_passthrough: bool = False
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -1006,6 +1008,10 @@ class Config:
             setattr(self.aiport, key, value)
         if self.aiport.transcode_maxrate_kbps < self.aiport.transcode_bitrate_kbps:
             raise ValueError("aiport.transcode_maxrate_kbps must be >= aiport.transcode_bitrate_kbps")
+        if isinstance(self.aiport.h265_passthrough, str):
+            self.aiport.h265_passthrough = _as_bool(self.aiport.h265_passthrough)
+        if not isinstance(self.aiport.h265_passthrough, bool):
+            raise ValueError("aiport.h265_passthrough must be a boolean")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -1644,6 +1650,7 @@ def load_config(
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
         ("AIPORT_TRANSCODE_BITRATE_KBPS", cfg.aiport, "transcode_bitrate_kbps", int),
         ("AIPORT_TRANSCODE_MAXRATE_KBPS", cfg.aiport, "transcode_maxrate_kbps", int),
+        ("AIPORT_H265_PASSTHROUGH", cfg.aiport, "h265_passthrough", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
