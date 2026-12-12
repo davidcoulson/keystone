@@ -92,6 +92,7 @@ Set `aiport.h265_passthrough: true` (or `KEYSTONE_AIPORT_H265_PASSTHROUGH=true`)
 - Protect's apps and browsers must be able to play H.265.
 - H.265 sub-streams are used for Medium and Low live view when the camera offers no H.264 sub-stream.
 - The camera's [own motion alarm](/docs/features/third-party-cameras/#camera-motion-events) reads H.264 only. Keep frame-based detection for a camera relayed as H.265.
+- An H.265 stream that sends no VPS, SPS and PPS in its first three keyframes can't be passed through. Keystone re-encodes it to H.264 when a VA-API encoder is available, and otherwise reports the camera as needing H.264.
 - Any other codec is still re-encoded to H.264 when a [VA-API encoder](/docs/hardware/intel/#va-api-transcoding) is available.
 
 The option is off by default.
