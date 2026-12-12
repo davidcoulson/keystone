@@ -6,13 +6,16 @@ import asyncio
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from keystone import aiport_flv
+from keystone import aiport, aiport_flv
 from keystone.aiport import AiPortService, PairedCameraState
+from keystone.aiport_detector import SmartDetectTracker
 from keystone.aiport_flv import (
     FlvStreamRelay,
+    MotionVideoBuffer,
     VaapiTranscode,
     build_flv_tag,
     encode_amf0_object,
@@ -323,3 +326,98 @@ async def test_service_passes_the_option_to_paired_and_source_relays(tmp_path: P
     cam = PairedCameraState(device_id="00005E005301", stream_url="rtsp://192.0.2.10/main")
     assert service._create_camera_relay(cam)._h265_passthrough
     assert service._create_camera_relay(cam, "rtsp://192.0.2.10/sub")._h265_passthrough
+
+
+AVC_SEQUENCE = b"\x17\x00\x00\x00\x00\x01\x64\x00\x1f\xff\xe1\x00\x04\x67\x64\x00\x1f\x01\x00\x02\x68\xee"
+
+
+def _motion_camera(tmp_path: Path, monkeypatch, notices: asyncio.Queue) -> tuple[AiPortService, PairedCameraState]:
+    """An ONVIF camera on ``camera_motion_events: auto`` whose motion listener replays ``notices``."""
+
+    async def listen(_endpoint, observed, *, on_status, **_kwargs):
+        on_status("subscribed")
+        while True:
+            active, done = await notices.get()
+            await observed(active, None)
+            done.set()
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    cfg = Config(state_dir=tmp_path)
+    cfg.aiport.enabled = True
+    cfg.aiport.h265_passthrough = True
+    cfg.aiport.camera_motion_events = "auto"
+    cfg.resolve_defaults()
+    service = AiPortService(cfg, expected_fingerprint="0" * 64, detector=SimpleNamespace(provider="CPUExecutionProvider"))  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="00005E005301", stream_url="rtsp://192.0.2.10/main")
+    cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=service.snapshots)
+    cam.motion_uses_relay_clock = True
+    cam.motion_video = MotionVideoBuffer()
+    service._cameras[cam.device_id] = cam
+    return service, cam
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["first-alarm", "saved-alarm"])
+@pytest.mark.parametrize("codec", ["h265", "h264"])
+async def test_camera_alarm_leaves_an_h265_relay_on_frame_detection(tmp_path: Path, monkeypatch, codec, saved):
+    notices: asyncio.Queue = asyncio.Queue()
+
+    async def alarm(active: bool) -> None:
+        done = asyncio.Event()
+        notices.put_nowait((active, done))
+        await asyncio.wait_for(done.wait(), 3)
+
+    service, cam = _motion_camera(tmp_path, monkeypatch, notices)
+    video = cam.motion_video
+    assert video is not None
+    if saved:
+        service.store.set_motion_source(cam.device_id, True)
+        cam.camera_motion_selected = video.enabled = True
+    sequence = _sequence(VPS, SPS, PPS) if codec == "h265" else AVC_SEQUENCE
+    _fake_ffmpeg(monkeypatch, FLV_HEADER + _tag(9, sequence))
+    service._start_motion_listener(cam)
+    relay = cam.relay = service._create_camera_relay(cam)
+    local = None
+    try:
+        if saved:
+            # The saved alarm is in charge until the relay has seen the camera's codec.
+            await alarm(False)
+            assert cam.waiting_for_motion
+        local = relay.subscribe_local()
+        await _until(lambda: relay._avc_sequence is not None)
+        assert relay.hevc == (codec == "h265")
+        if saved:
+            assert cam.waiting_for_motion == (codec == "h264")
+        await alarm(True)
+        await alarm(False)
+        if codec == "h264":
+            assert cam.camera_motion_selected and video.enabled
+            assert service.store.state["motion_alarm_cameras"] == [cam.device_id]
+        else:
+            assert not cam.camera_motion_selected and not video.enabled and not cam.waiting_for_motion
+            assert service.status()["pairedCameras"][0]["motionSource"] == "frames"
+            # A saved selection is kept for when the camera sends H.264 again.
+            assert service.store.state.get("motion_alarm_cameras", []) == ([cam.device_id] if saved else [])
+    finally:
+        if local is not None:
+            local.close()
+        await service._stop_motion_listener(cam)
+        await relay.stop()
+
+
+async def test_stream_control_keeps_a_saved_alarm_off_a_running_h265_relay(tmp_path: Path, monkeypatch):
+    service, cam = _motion_camera(tmp_path, monkeypatch, asyncio.Queue())
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr(service, "_analyze_camera_loop", lambda _: asyncio.Event().wait())
+    monkeypatch.setattr(service, "_emit_camera_ready", AsyncMock())
+    service.store.set_motion_source(cam.device_id, True)
+    request = {"deviceID": cam.device_id, "streamUrl": cam.stream_url, "streaming": True}
+    try:
+        for hevc in (False, True, False):
+            if cam.relay is not None:
+                cam.relay.hevc = hevc
+            await service._dispatch_rpc("OnvifStreamControl", request)
+            assert cam.relay is not None and service._cameras[cam.device_id] is cam
+            assert cam.camera_motion_selected == (not hevc)
+            assert cam.motion_video is not None and cam.motion_video.enabled == (not hevc)
+    finally:
+        await service._dispatch_rpc("OnvifStreamControl", {"deviceID": cam.device_id, "streaming": False})

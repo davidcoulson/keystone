@@ -1171,6 +1171,7 @@ class FlvStreamRelay:
         scale_source: Callable[[], FlvStreamRelay | None] | None = None,
         scale: tuple[int, int] | None = None,
         h265_passthrough: bool = False,
+        on_hevc: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
         self._h265_passthrough = h265_passthrough
@@ -1181,6 +1182,8 @@ class FlvStreamRelay:
         if self.scale_source is not None:
             include_audio = False
             camera_clock = False
+        self._on_hevc = on_hevc
+        self.hevc = False  # The camera's H.265 is being passed through, as of the last sequence header
         self._vaapi_transcode = vaapi_transcode
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
@@ -2304,7 +2307,12 @@ class FlvStreamRelay:
                     if hevc_packet is not None:
                         cached_avc_seq = ubnt_hevc_config(data[5:])
                         sequence_dims = None
+                        if not self.hevc:
+                            self.hevc = True
+                            if self._on_hevc is not None:
+                                self._on_hevc()
                     else:
+                        self.hevc = False
                         if data_size >= 10 and data[5] == 0x01:
                             avc_nal_length_size = (data[9] & 0x03) + 1
                         cached_avc_seq = normalize_avc_sequence_header(data)

@@ -342,6 +342,11 @@ class PairedCameraState:
         return len(self.analyzer_drops)
 
     @property
+    def relays_hevc(self) -> bool:
+        """Whether the relay passes H.265 through, which the motion replay buffer cannot hold."""
+        return getattr(self.relay, "hevc", False) is True
+
+    @property
     def has_selected_motion_subscription(self) -> bool:
         return self.camera_motion_selected and self.motion_subscription == "subscribed"
 
@@ -2472,7 +2477,8 @@ class AiPortService:
 
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
-            cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
+            cam.motion_uses_relay_clock and not cam.relays_hevc
+            and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
         )
         # Replay uses packet receipt times. Keep the RTCP clock on the live reader.
         use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam)
@@ -2596,6 +2602,7 @@ class AiPortService:
             vaapi_transcode=self._relay_vaapi_transcode(),
             **failover,
             h265_passthrough=self.config.aiport.h265_passthrough,
+            on_hevc=lambda: self._keep_frame_detection(cam),
         )
         if paired:  # Late-alarm video buffer only on the camera's own stream
             relay.motion_video = cam.motion_video
@@ -2604,6 +2611,23 @@ class AiPortService:
                 if (src := sources.get(channel)) is None or src.url == cam.stream_url:
                     relay.set_channel(channel, destination, stream_name)
         return relay
+
+    def _keep_frame_detection(self, cam: PairedCameraState) -> None:
+        """Take detection back from the camera's alarm once its relay turns out to pass H.265 through.
+
+        The replay buffer holds H.264 only, so an alarm would leave the analyzer waiting with no
+        frames to replay. The saved selection stays for when the camera sends H.264 again.
+        """
+        if not cam.camera_motion_selected:
+            return
+        now_ms = self._motion_clocks(cam)[2]
+        cam.basic_motion.clear()
+        cam.motion_edges.clear()
+        cam.motion_edges.append((None, now_ms))  # End the alarm's level on the frame timeline.
+        cam.camera_motion_selected = False
+        if cam.motion_video is not None:
+            cam.motion_video.enabled = False
+            cam.motion_video.reset(now_ms)
 
     def _relay_vaapi_transcode(self) -> VaapiTranscode | None:
         accel = self.config.acceleration
@@ -3248,7 +3272,7 @@ class AiPortService:
             if age > MAX_NOTIFICATION_AGE_MS or notice_ms < max(last_notice_ms, cam.motion_not_before_ms or 0):
                 return False
             last_notice_ms = notice_ms
-            if active is not True and not cam.camera_motion_selected:
+            if not cam.camera_motion_selected and (active is not True or cam.relays_hevc):
                 return True  # Accept the timestamp while frame detection remains in control.
             occurrence_ms = notice_ms if age <= stream_ms or cam.motion_uses_relay_clock else receipt_ms
             if cam.motion_video is not None:

@@ -84,7 +84,7 @@ Automatic discovery verifies the paired MAC and a single video input before subs
 
 After a clear, Keystone finishes outstanding events and package follow-up scans, then parks the JPEG decoder. The recording relay stays connected. A new alarm wakes analysis at `aiport.detect_fps`. While a subscribed alarm is quiet, Keystone checks a frame about once a minute and follows any object it starts tracking. Short activity between these checks still needs a timely alarm.
 
-The relay buffers four seconds of compressed H.264 and the preceding keyframe, capped at 4 MiB per selected camera. It does not buffer H.265 sent with [H.265 passthrough](/docs/cameras/#h265). If a cloud bridge delivers an alarm after those frames have been evicted, a brief passage can be missed. Idle snapshot requests can use a recent recording keyframe. The experimental RTCP [camera clock](#camera-clock) uses continuous sampling from the shared reader.
+The relay buffers four seconds of compressed H.264 and the preceding keyframe, capped at 4 MiB per selected camera. It does not buffer H.265 sent with [H.265 passthrough](/docs/cameras/#h265), so those cameras stay on frame-based detection and their alarm selection is not used. If a cloud bridge delivers an alarm after those frames have been evicted, a brief passage can be missed. Idle snapshot requests can use a recent recording keyframe. The experimental RTCP [camera clock](#camera-clock) uses continuous sampling from the shared reader.
 
 ### Events in Protect [#motion-events-in-protect]
 
