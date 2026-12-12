@@ -92,7 +92,9 @@ _H264_REQUIRED_MESSAGE = (
 )
 # Without a forced AVC tag, FFmpeg names the codec its FLV muxer cannot carry (H.265 before FFmpeg 6.1).
 _FLV_CODEC_REJECTION = "not compatible with flv"
-_CODEC_REJECTIONS = (_FLV_AVC_TAG_REJECTION, _FLV_CODEC_REJECTION)
+# FFmpeg's newer wording for the same refusal, e.g. "Codec mpeg4 is not supported in the official FLV specification".
+_FLV_SPECIFICATION_REJECTION = "is not supported in the official FLV specification"
+_CODEC_REJECTIONS = (_FLV_AVC_TAG_REJECTION, _FLV_CODEC_REJECTION, _FLV_SPECIFICATION_REJECTION)
 # Enhanced RTMP video tags, as FFmpeg muxes H.265: bit 7, frame type, packet type, then a FourCC.
 _HEVC_FOURCC = b"hvc1"
 _EX_SEQUENCE_START = 0

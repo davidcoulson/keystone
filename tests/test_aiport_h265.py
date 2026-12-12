@@ -230,10 +230,17 @@ async def test_relay_keeps_the_avc_tag_for_h264_cameras_unless_passthrough_is_on
 
 
 @pytest.mark.parametrize("transcode", [None, VaapiTranscode("/dev/dri/renderD128", False, 26)])
-@pytest.mark.parametrize("source", ["other-codec-tag", "ffmpeg-cannot-mux"])
+@pytest.mark.parametrize("source", ["other-codec-tag", "ffmpeg-cannot-mux", "ffmpeg-flv-specification"])
 async def test_relay_falls_back_when_the_source_is_not_h264_or_h265(monkeypatch, source, transcode):
     first = FLV_HEADER + _tag(9, b"\x90vp09" + bytes(8)) if source == "other-codec-tag" else b""
-    stderr = b"" if first else b"[flv @ 0x1] Video codec hevc not compatible with flv\n"
+    stderr = {
+        "other-codec-tag": b"",
+        "ffmpeg-cannot-mux": b"[flv @ 0x1] Video codec hevc not compatible with flv\n",
+        "ffmpeg-flv-specification": (
+            b"[flv @ 0x1] Codec mpeg4 is not supported in the official FLV specification,\n"
+            b"[out#0/flv @ 0x2] Could not write header (incorrect codec parameters ?): Invalid argument\n"
+        ),
+    }[source]
     commands, _ = _fake_ffmpeg(monkeypatch, first, b"", stderr=stderr)
     relay = _relay("CAM_VP9", vaapi_transcode=transcode)
     relay.start()
