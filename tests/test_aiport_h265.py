@@ -171,8 +171,9 @@ async def test_tag_reader_holds_an_incomplete_sequence_header_until_a_keyframe_c
     )
     stream.feed_eof()
     reader = aiport_flv._FlvTagReader(stream, hevc=True)
-    tags = [b"".join(await reader.read()) for _ in range(5)]
-    assert tags == [audio, _tag(9, _sequence(VPS, SPS, PPS), 0), keyframe, inter, complete]
+    # Each tag the reader drops or holds comes back as None, so the relay can recheck demand.
+    tags = [b"".join(tag) if tag else None for tag in [await reader.read() for _ in range(8)]]
+    assert tags == [None, None, audio, None, _tag(9, _sequence(VPS, SPS, PPS), 0), keyframe, inter, complete]
     with pytest.raises(asyncio.IncompleteReadError):
         await reader.read()
 
@@ -180,8 +181,51 @@ async def test_tag_reader_holds_an_incomplete_sequence_header_until_a_keyframe_c
 async def test_tag_reader_gives_up_on_a_stream_without_parameter_sets():
     stream = asyncio.StreamReader()
     stream.feed_data(_tag(9, _sequence(SPS, PPS)) + _tag(9, _frame(IDR, key=True, cts=0)) * 3)
-    with pytest.raises(RuntimeError, match="no VPS, SPS and PPS"):
-        await aiport_flv._FlvTagReader(stream, hevc=True).read()
+    reader = aiport_flv._FlvTagReader(stream, hevc=True)
+    assert [await reader.read() for _ in range(3)] == [None] * 3
+    with pytest.raises(aiport_flv._HevcParameterSetsMissing, match="no VPS, SPS and PPS"):
+        await reader.read()
+
+
+@pytest.mark.parametrize("transcode", [None, VaapiTranscode("/dev/dri/renderD128", False, 26)])
+async def test_relay_stops_copying_h265_that_never_sends_parameter_sets(monkeypatch, caplog, transcode):
+    without_vps = FLV_HEADER + _tag(9, _sequence(SPS, PPS)) + _tag(9, _frame(IDR, key=True, cts=0)) * 3
+    commands, _ = _fake_ffmpeg(monkeypatch, without_vps, without_vps, without_vps)
+    relay = _relay("CAM_NO_VPS", vaapi_transcode=transcode)
+    caplog.set_level("INFO", logger="keystone.aiport_flv")
+    relay.start()
+    try:
+        if transcode is None:
+            await _until(lambda: relay.avc_incompatible)
+            assert relay.unavailable and len(commands) == 1
+            assert "H.265 stream carries no VPS, SPS and PPS" in (relay.last_error or "")
+            assert "main stream encoding to H.264" in (relay.last_error or "")
+        else:
+            await _until(lambda: len(commands) >= 2)
+            assert relay.transcoding and "h264_vaapi" in commands[1] and "-tag:v" in commands[1]
+            assert "H.265 stream carries no VPS, SPS and PPS" in caplog.text
+    finally:
+        await relay.stop()
+
+
+async def test_relay_stops_reading_dropped_h265_frames_after_the_last_subscriber_closes(monkeypatch):
+    inter = _tag(9, _frame(TRAIL, key=False), 40)
+    commands, readers = _fake_ffmpeg(monkeypatch, FLV_HEADER + _tag(9, _sequence(SPS, PPS)) + inter)
+    relay = _relay("CAM_IDLE")
+    relay.remove_channel("video1")
+    local = relay.subscribe_local()
+    try:
+        await _until(lambda: readers and not readers[0]._buffer)
+        assert relay._proc is not None
+        local.close()
+        for _ in range(3):  # The relay notices on the next tag, as it does for frames it forwards.
+            readers[0].feed_data(inter)
+            await asyncio.sleep(0.05)
+        await _until(lambda: relay._proc is None, timeout=1.0)
+        assert len(commands) == 1
+    finally:
+        local.close()
+        await relay.stop()
 
 
 async def test_relay_passes_h265_to_protect_in_ubiquiti_framing_and_unchanged_to_local_decoders(monkeypatch):
