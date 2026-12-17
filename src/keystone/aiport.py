@@ -2526,26 +2526,6 @@ class AiPortService:
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
 
-    def _camera_substream_discovery_enabled(self, cam: PairedCameraState) -> bool:
-        global_enabled = self.config.aiport.substream_discovery
-        override = next(
-            (
-                entry.substream_discovery
-                for entry in self._camera_config_entries(cam.device_id)
-                if entry.substream_discovery is not None
-            ),
-            None,
-        )
-        if override is None:
-            return global_enabled
-        if not override and global_enabled and not cam.substream_skip_logged:
-            LOG.info(
-                "ONVIF substream discovery disabled for camera %s by cameras.<id>.substream_discovery",
-                cam.device_id,
-            )
-            cam.substream_skip_logged = True
-        return override
-
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
         return target in {"ALL", cam.device_id}
