@@ -8993,32 +8993,6 @@ async def test_single_stream_scales_medium_and_low_from_paired_relay(tmp_path: P
         await svc._stop_camera_pipelines(cam)
 
 
-async def test_flv_relay_restores_audio_after_video_only_fallback(monkeypatch):
-    """A steady video-only stream is restarted with audio once a probe finds the audio back."""
-    from keystone.aiport_flv import FlvStreamRelay
-
-    relay = FlvStreamRelay(ffmpeg_path="/bin/false", device_id="CAM", rtsp_url="rtsp://192.0.2.10/s")
-    relay._use_audio = False
-    relay._stream_established = True
-    relay._audio_header_failures = 1
-    relay._next_audio_retry_mono = 0.0
-    probes = iter([False, True])
-
-    async def fake_probe() -> bool:
-        return next(probes)
-
-    terminated = []
-    relay._proc = SimpleNamespace(returncode=None, terminate=lambda: terminated.append(True))  # type: ignore[assignment]
-    monkeypatch.setattr(relay, "_probe_audio", fake_probe)
-    relay.audio_retry_cooldown = relay.audio_retry_max_cooldown = 0.0  # Retry the probe at once.
-    monkeypatch.setattr(aiport_flv.asyncio, "sleep", AsyncMock())
-
-    await asyncio.wait_for(relay._watch_for_audio(), 2)
-    # The failed probe backs off and keeps the stream; the good one restarts it with audio.
-    assert relay._audio_header_failures == 2
-    assert terminated == [True] and relay._audio_upgrade_pending and relay._next_audio_retry_mono == 0.0
-
-
 async def test_aiport_failing_source_moves_its_channels_to_another_stream(tmp_path: Path, monkeypatch):
     """A Medium/Low source whose relay keeps failing is dropped; its channels move to the next fitting one."""
     from keystone.aiport_onvif import StreamProfile

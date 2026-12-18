@@ -1673,11 +1673,6 @@ class FlvStreamRelay:
             self._cqp_fallback_needed = False
             self._clock_startup_failed = False
             delay = 1.0
-            watcher = (
-                asyncio.create_task(self._watch_for_audio())
-                if self.include_audio and not self._use_audio
-                else None
-            )
             try:
                 await self._stream_once()
                 if self._audio_upgrade_pending:
@@ -1816,10 +1811,6 @@ class FlvStreamRelay:
                         delay,
                     )
             finally:
-                if watcher is not None:
-                    watcher.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await watcher
                 self.running = False
                 self._stream_established = False
                 self._stream_has_audio = False
@@ -1833,54 +1824,6 @@ class FlvStreamRelay:
         self._media_changed.set()
         if self.unavailable and not self._stopped and self._on_unavailable is not None:
             self._on_unavailable()
-
-    async def _watch_for_audio(self) -> None:
-        """While streaming video-only after an audio timeout, check the camera's audio in the
-        background and restart the stream with audio once it is back.
-
-        A steady video-only stream never reconnects, so without this the relay would stay
-        silent until a restart. The probe opens a short extra session, so the Protect stream
-        is only interrupted once audio is known to work.
-        """
-        while not self._stopped:
-            await asyncio.sleep(max(1.0, self._next_audio_retry_mono - time.monotonic()))
-            if not self._stream_established:
-                continue
-            if await self._probe_audio():
-                LOG.info(
-                    "FLV relay for %s (%s): camera audio is back; reconnecting with audio",
-                    self.device_id,
-                    self.stream_name or ",".join(self._sinks),
-                )
-                self._next_audio_retry_mono = 0.0
-                proc = self._proc
-                if proc is not None and proc.returncode is None:
-                    self._audio_upgrade_pending = True
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.terminate()
-                return
-            self._audio_header_failures += 1
-            self._next_audio_retry_mono = time.monotonic() + min(
-                self.audio_retry_max_cooldown,
-                self.audio_retry_cooldown * (2 ** min(self._audio_header_failures - 1, 4)),
-            )
-
-    async def _probe_audio(self) -> bool:
-        """True when the camera delivers a couple of seconds of audio within the header timeout."""
-        proc = await asyncio.create_subprocess_exec(
-            self.ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp", "-i", self.rtsp_url,
-            "-map", "0:a:0", "-t", "2", "-f", "null", "-",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            return await asyncio.wait_for(proc.wait(), self.audio_header_timeout + 2.0) == 0
-        except TimeoutError:
-            return False
-        finally:
-            await terminate_process(proc)
 
     def _write_to_sink(self, sink: _FlvChannelSink, data: bytes) -> bool:
         writer = sink.writer
