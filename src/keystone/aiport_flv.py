@@ -1252,6 +1252,7 @@ class FlvStreamRelay:
         self._clock_backoff = 1.0
         self._clock_startup_failed = False
         self.avc_incompatible = False
+        self._codec_required_message = _H264_REQUIRED_MESSAGE
         self._avc_protect_error: str | None = None
         self.unavailable = False
 
@@ -1803,7 +1804,7 @@ class FlvStreamRelay:
                     if vaapi_failed:
                         protect_error = (
                             f"Re-encoding the camera stream to H.264 with VA-API failed, and "
-                            f"{_H264_REQUIRED_MESSAGE} ({self.last_error})"
+                            f"{self._codec_required_message} ({self.last_error})"
                         )
                         local_error = (
                             "Falling back to direct RTSP for local consumers "
@@ -1812,7 +1813,7 @@ class FlvStreamRelay:
                     else:
                         suffix = f" (ffmpeg: {self._last_stderr})" if self._last_stderr else ""
                         protect_error = redact_stream_urls(
-                            f"RuntimeError: {_H264_REQUIRED_MESSAGE}{suffix}",
+                            f"RuntimeError: {self._codec_required_message}{suffix}",
                             stream_url=self.rtsp_url,
                         )
                         local_error = f"Falling back to direct RTSP for local consumers ({self.last_error})"
@@ -2039,16 +2040,17 @@ class FlvStreamRelay:
             raise _TranscodeSwitch from cause
         self.avc_incompatible = True
         if reason is not None:
-            raise RuntimeError(
+            self._codec_required_message = (
                 f"AI Port cannot pass this H.265 stream through to Protect ({reason}). "
                 "Set the camera's main stream encoding to H.264"
-            ) from cause
-        if self._h265_passthrough:
-            raise RuntimeError(
+            )
+        elif self._h265_passthrough:
+            self._codec_required_message = (
                 "AI Port live view and recording require H.264 (AVC) or H.265 (HEVC), and relaying "
                 "H.265 needs FFmpeg 6.1 or newer. Set the camera's main stream encoding to H.264"
-            ) from cause
-        raise RuntimeError(_H264_REQUIRED_MESSAGE) from cause
+            )
+        # The user-facing text goes to Protect only; local-only consumers log this neutral reason.
+        raise RuntimeError("FFmpeg rejected the camera codec for AVC FLV") from cause
 
     async def _stream_once(self) -> None:
         if self.scale_source is not None:
