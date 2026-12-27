@@ -2263,13 +2263,16 @@ class FlvStreamRelay:
             tags = _FlvTagReader(proc.stdout, hevc=self._h265_passthrough)
 
             async def read_tag() -> tuple[bytes, bytes] | None:
-                remaining = first_keyframe_deadline - time.monotonic()
-                if self._stream_established or remaining >= _TAG_READ_TIMEOUT:
+                if self._stream_established:
                     return await tags.read()
+                # Bound the whole tag (header and body) by the first-keyframe deadline.
+                remaining = first_keyframe_deadline - time.monotonic()
                 try:
                     return await asyncio.wait_for(tags.read(), timeout=max(remaining, 0.0))
                 except TimeoutError as exc:
-                    raise TimeoutError(keyframe_error) from exc
+                    if time.monotonic() >= first_keyframe_deadline:
+                        raise TimeoutError(keyframe_error) from exc
+                    raise
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
