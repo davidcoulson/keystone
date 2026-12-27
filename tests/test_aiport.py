@@ -6549,11 +6549,11 @@ def _assert_rtsp_input(args, url):
     assert set(protocols) == {"rtsp", "rtsps", "rtp", "rtcp", "srtp", "tcp", "udp", "tls"}
 
 
-@pytest.mark.parametrize("substream", [False, True])
-async def test_relay_rtsp_input_options(tmp_path, monkeypatch, substream):
+@pytest.mark.parametrize("source", [False, True])
+async def test_relay_rtsp_input_options(tmp_path, monkeypatch, source):
     svc, cam = _analyzer_camera(tmp_path)
-    url = "rtsps://camera.invalid/sub" if substream else cam.stream_url
-    relay = svc._create_substream_relay(cam, url) if substream else svc._create_camera_relay(cam)
+    url = "rtsps://camera.invalid/sub" if source else cam.stream_url
+    relay = svc._create_camera_relay(cam, url) if source else svc._create_camera_relay(cam)
     stream = AsyncMock()
     monkeypatch.setattr(relay, "_stream_flv", stream)
     await relay._stream_once()
